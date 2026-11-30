@@ -288,18 +288,6 @@ export const renderEmailLayout = ({
        </td>`
     : `<td width="54" height="54" align="center" valign="middle" bgcolor="${COLORS.accent}" style="width:54px;height:54px;border-radius:13px;background:${COLORS.accent};font-family:Georgia,'Times New Roman',serif;font-size:28px;line-height:54px;font-weight:700;color:${COLORS.primary};">&#9878;</td>`;
 
-  // Header right link (only if websiteUrl is populated and valid)
-  let headerRightHtml = '';
-  if (brand.websiteUrl && brand.websiteUrl.trim()) {
-    try {
-      const urlObj = new URL(brand.websiteUrl);
-      const displayHost = urlObj.hostname.replace(/^www\./, '');
-      headerRightHtml = `<a href="${escapeHtml(brand.websiteUrl)}" style="color:${COLORS.footerText};text-decoration:none;">${escapeHtml(displayHost)}</a>`;
-    } catch {
-      headerRightHtml = `<a href="${escapeHtml(brand.websiteUrl)}" style="color:${COLORS.footerText};text-decoration:none;">${escapeHtml(brand.websiteUrl)}</a>`;
-    }
-  }
-
   // Support section: only rendered if showSupport is true AND at least one contact channel is non-empty
   let supportBlockHtml = '';
   if (showSupport && (brand.supportPhone.trim() || brand.supportEmail.trim())) {
@@ -380,9 +368,6 @@ ${preheaderHtml}
               <div style="margin-top:3px;font-family:'Segoe UI',Arial,sans-serif;font-size:9.5px;line-height:13px;font-weight:800;letter-spacing:2px;text-transform:uppercase;color:${COLORS.accent};">${safeTagline}</div>
             </td>
           </tr></table>
-        </td>
-        <td align="right" valign="middle" style="font-family:'Segoe UI',Arial,sans-serif;font-size:11px;font-weight:700;color:${COLORS.footerText};">
-          ${headerRightHtml}
         </td>
       </tr></table>
     </td></tr>
