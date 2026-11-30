@@ -2,14 +2,28 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import sharp from 'sharp';
-import { deleteFromCloudinary } from './cloudinary.service.js';
+import { uploadBufferToCloudinary, deleteFromCloudinary } from './cloudinary.service.js';
 
 const UPLOADS_ROOT = path.resolve(process.cwd(), 'uploads');
 const IMAGES_DIR = path.join(UPLOADS_ROOT, 'images');
 
-// Ensure base directories exist
-if (!fs.existsSync(IMAGES_DIR)) {
-  fs.mkdirSync(IMAGES_DIR, { recursive: true });
+/**
+ * Returns active photo storage driver: 'cloudinary' | 'local'
+ * Configurable via process.env.PHOTO_STORAGE (or IMAGE_STORAGE_PROVIDER).
+ * Defaults to 'cloudinary' for safe serverless operation (e.g. Vercel).
+ */
+export const getStorageDriver = () => {
+  const driver = (process.env.PHOTO_STORAGE || process.env.IMAGE_STORAGE_PROVIDER || 'cloudinary').trim().toLowerCase();
+  return driver === 'local' ? 'local' : 'cloudinary';
+};
+
+// Ensure base directories exist only when running in local storage mode
+if (getStorageDriver() === 'local' && !fs.existsSync(IMAGES_DIR)) {
+  try {
+    fs.mkdirSync(IMAGES_DIR, { recursive: true });
+  } catch (err) {
+    console.warn('[ImageStorage] Could not create IMAGES_DIR:', err.message);
+  }
 }
 
 /**
@@ -45,7 +59,7 @@ export const resolveImageUrl = (url, req = null) => {
 
 /**
  * Returns the small.avif variant URL given a medium.avif URL.
- * Falls back to original URL if not an AVIF variant.
+ * Falls back to original URL if not an AVIF variant (e.g. Cloudinary).
  */
 export const getSmallVariantUrl = (url) => {
   if (!url || typeof url !== 'string') return null;
@@ -89,8 +103,9 @@ export const generateImageId = (prefix = 'img') => {
 };
 
 /**
- * Processes an input image buffer, converts it to two AVIF variants (small & medium),
- * and stores them in uploads/images/<imageId>/.
+ * Processes an input image buffer based on PHOTO_STORAGE env variable:
+ * - If PHOTO_STORAGE === 'cloudinary': uploads directly to Cloudinary and returns CDN URLs.
+ * - If PHOTO_STORAGE === 'local': converts into two AVIF variants (small & medium) and stores locally.
  *
  * @param {object} params
  * @param {Buffer} params.buffer - Raw image file buffer from Multer
@@ -109,6 +124,27 @@ export const processAndSaveImage = async ({
     throw new Error('Valid image file buffer is required for processing.');
   }
 
+  const driver = getStorageDriver();
+
+  // Cloudinary Storage Driver
+  if (driver === 'cloudinary') {
+    const uploadResult = await uploadBufferToCloudinary(buffer, customId);
+    const url = uploadResult.url;
+    const publicId = uploadResult.publicId;
+
+    return {
+      imageId: publicId,
+      publicId,
+      url,
+      smallUrl: url,
+      mediumUrl: url,
+      relativeUrl: url,
+      relativeSmallUrl: url,
+      relativeMediumUrl: url
+    };
+  }
+
+  // Local Storage Driver (Sharp + AVIF dual resolution)
   const preset = CATEGORY_PRESETS[category] || CATEGORY_PRESETS.AVATAR;
   const imageId = customId && typeof customId === 'string' && customId.startsWith('img_')
     ? customId
@@ -159,22 +195,25 @@ export const processAndSaveImage = async ({
 };
 
 /**
- * Safely deletes the image folder uploads/images/<imageId>/ and all variants.
- * If publicId is from legacy Cloudinary (e.g. contains '/'), it skips without crashing.
+ * Safely deletes image assets:
+ * - If driver is 'cloudinary' or ID is Cloudinary publicId: destroys asset from Cloudinary.
+ * - If local: deletes folder uploads/images/<imageId>/ safely from disk.
  *
- * @param {string} imageId - Unique local image ID or legacy publicId
+ * @param {string} imageId - Unique local image ID or Cloudinary publicId
  */
 export const deleteImageFolder = async (imageId) => {
   if (!imageId || typeof imageId !== 'string') return;
 
   const trimmed = imageId.trim();
 
-  // If it's a legacy Cloudinary public ID, cleanly remove from Cloudinary
-  if (trimmed.includes('/') || !trimmed.startsWith('img_')) {
+  // If driver is cloudinary or if it's a legacy Cloudinary public ID, remove from Cloudinary
+  if (getStorageDriver() === 'cloudinary' || trimmed.includes('/') || !trimmed.startsWith('img_')) {
     try {
       await deleteFromCloudinary(trimmed).catch(() => {});
     } catch {}
-    return;
+    if (getStorageDriver() === 'cloudinary' && !trimmed.startsWith('img_')) {
+      return;
+    }
   }
 
   // Sanitize path against directory traversal
@@ -195,8 +234,10 @@ export const deleteImageFolder = async (imageId) => {
 };
 
 export default {
+  getStorageDriver,
   processAndSaveImage,
   deleteImageFolder,
   resolveImageUrl,
+  getSmallVariantUrl,
   getBaseUrl
 };
