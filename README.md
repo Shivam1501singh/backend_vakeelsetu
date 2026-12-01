@@ -1429,6 +1429,232 @@ Help Request reference IDs can be customized via environment variables without r
 
 ---
 
+### My Help Requests (tracking)
+
+Logged-in **Users** (`USER`) and **Advocates** (`ADVOCATE`) can view and search their own help requests and track a status timeline.
+
+#### Rules
+- **Create (`POST /api/help`)**: Publicly accessible (no 401 on missing/invalid tokens). If a valid `USER` or `ADVOCATE` token is provided, the request is linked to `userId` or `advocateId` automatically; otherwise it is created as a guest request.
+- **Lazy Email Linking**: Unowned guest requests (`userId IS NULL AND advocateId IS NULL`) whose `email` matches a logged-in account's **verified** email (`emailVerified === true`, case-insensitive) are automatically linked to that account on their first `my-requests` list or detail call. Accounts with `emailVerified: false` never match or link guest requests.
+- **Own Requests Only**: Tracking endpoints require `USER` or `ADVOCATE` authentication. Searching for or viewing another person's `referenceId` returns `404` `"Request not found."` (identical to a non-existent ID).
+- **Not Included**: User replies, ticket reopening, status-change/reply emails (only the existing request-received acknowledgement email is sent), guest tracking on these endpoints, and multi-message threads.
+
+#### Status Mapping & Timeline Rules
+| Internal `HelpRequestStatus` | API `status` | API `statusLabel` | `timeline` `reached` steps |
+|---|---|---|---|
+| `OPEN` | `RECEIVED` | `Received` | `RECEIVED` |
+| `IN_PROGRESS` | `IN_PROGRESS` | `In progress` | `RECEIVED`, `IN_PROGRESS` |
+| `RESOLVED` / `CLOSED` | `RESOLVED` | `Resolved` | `RECEIVED`, `IN_PROGRESS`, `RESOLVED` |
+| *Unknown* | `RECEIVED` *(logged warning)* | `Received` | `RECEIVED` |
+
+- `inProgressAt` is set once when staff/admin first moves a request to `IN_PROGRESS`; `resolvedAt` is set once when first moved to `RESOLVED` or `CLOSED`. Existing timestamps are never overwritten.
+- **Legacy requests**: Requests created before these columns existed have `inProgressAt: null` and `resolvedAt: null`; `timeline[].reached` still reflects the current `status`, while `at` is `null` for steps reached prior to this change.
+
+#### Never-Returned Fields
+Whitelisted responses strictly exclude: `respondedById`, `respondedByType`, `respondedByName` (staff identity is always masked as `"VakeelSetu Support"`), `userId`, `advocateId`, `acknowledgementEmailSentAt`, `email`, `phoneNumber`, `name`, internal/admin fields, and any other user's data.
+
+#### 1. List My Help Requests
+- **Endpoint:** `GET /api/help/my-requests`
+- **Authentication:** `Bearer <token>` or `auth_token` cookie (`USER` or `ADVOCATE` only)
+- **Rate Limit:** `60` requests/minute per user (`429` when exceeded)
+- **Query Params:**
+  - `status`: `ALL` (default) | `RECEIVED` | `IN_PROGRESS` | `RESOLVED`
+  - `search`: reference ID filter (trimmed, uppercased; exact or prefix match within the user's own requests)
+  - `page`: integer >= 1 (default `1`)
+  - `limit`: integer 1..50 (default `10`, max `50`)
+- **Success Response (`200 OK`):**
+  ```json
+  {
+    "success": true,
+    "requests": [
+      {
+        "referenceId": "VSH-5SVQFS",
+        "submittedAt": "2026-11-28T11:54:00.000Z",
+        "status": "IN_PROGRESS",
+        "statusLabel": "In progress",
+        "hasResponse": true,
+        "lastUpdatedAt": "2026-11-29T06:10:00.000Z"
+      }
+    ],
+    "counts": {
+      "ALL": 3,
+      "RECEIVED": 1,
+      "IN_PROGRESS": 1,
+      "RESOLVED": 1
+    },
+    "pagination": {
+      "page": 1,
+      "limit": 10,
+      "total": 3,
+      "totalPages": 1,
+      "hasNextPage": false
+    }
+  }
+  ```
+
+#### 2. Get My Help Request Detail
+- **Endpoint:** `GET /api/help/my-requests/:referenceId`
+- **Authentication:** `Bearer <token>` or `auth_token` cookie (`USER` or `ADVOCATE` only)
+- **Rate Limit:** `60` requests/minute per user (`429` when exceeded)
+- **Validation:** `:referenceId` is trimmed and uppercased and must match `^[A-Z0-9-]{4,30}$` (`400` otherwise).
+- **Success Response (`200 OK`):**
+  ```json
+  {
+    "success": true,
+    "request": {
+      "referenceId": "VSH-5SVQFS",
+      "submittedAt": "2026-11-28T11:54:00.000Z",
+      "concern": "Unable to download my consultation receipt.",
+      "status": "IN_PROGRESS",
+      "statusLabel": "In progress",
+      "timeline": [
+        { "status": "RECEIVED", "label": "Received", "reached": true, "at": "2026-11-28T11:54:00.000Z" },
+        { "status": "IN_PROGRESS", "label": "In progress", "reached": true, "at": "2026-11-29T06:10:00.000Z" },
+        { "status": "RESOLVED", "label": "Resolved", "reached": false, "at": null }
+      ],
+      "response": {
+        "from": "VakeelSetu Support",
+        "message": "We are reviewing your transaction and will update you shortly.",
+        "respondedAt": "2026-11-29T06:10:00.000Z"
+      },
+      "lastUpdatedAt": "2026-11-29T06:10:00.000Z"
+    }
+  }
+  ```
+  - `response` is `null` when no staff reply has been added yet.
+
+#### Error Responses
+- `400 Bad Request`: invalid `referenceId` format or invalid query parameters.
+- `401 Unauthorized`: missing, expired, or invalid authentication token.
+- `403 Forbidden`: authenticated with a role other than `USER` or `ADVOCATE` (e.g., `ADMIN` or `STAFF`).
+- `404 Not Found`: `{ "success": false, "message": "Request not found." }` (non-existent or belongs to another user).
+- `429 Too Many Requests`: rate limit of 60 requests/minute exceeded.
+
+#### Postman Testing Scenarios (My Help Requests)
+1. **Logged-in user create & list:** Authenticate as a `USER`, call `POST {{BASE_URL}}/api/help`, then `GET {{BASE_URL}}/api/help/my-requests` -> the new request appears at the top.
+2. **Guest create + verified email lazy link:** Submit `POST {{BASE_URL}}/api/help` without a token using the same email as a verified `USER` -> call `GET {{BASE_URL}}/api/help/my-requests` as that user -> the request appears and is now linked.
+3. **Cross-user isolation:** Log in as a different `USER` and call `GET {{BASE_URL}}/api/help/my-requests/{{REFERENCE_ID}}` -> returns `404` `"Request not found."`.
+4. **Status timeline & response:** As Staff/Admin, `PATCH {{BASE_URL}}/api/admin/help/{{ID}}` with `status: "IN_PROGRESS"` -> user detail shows `timeline[1].at` (`inProgressAt`). Staff updates to `status: "RESOLVED"` with a `response` -> user detail shows `status: "RESOLVED"`, `timeline[2].at` (`resolvedAt`), and `response.from: "VakeelSetu Support"`.
+5. **Advocate flow:** Repeat steps 1–4 using an `ADVOCATE` token -> behaves identically.
+6. **Unauthenticated access:** Call `GET {{BASE_URL}}/api/help/my-requests` with no token -> `401 Unauthorized`.
+7. **Case-insensitive reference ID:** Call `GET {{BASE_URL}}/api/help/my-requests/{{lowercase_ref_id}}` -> `200 OK`.
+8. **Guest create regression:** Call `POST {{BASE_URL}}/api/help` with no token (or an invalid token) -> `201 Created` with `referenceId` as before.
+
+---
+
+### My Help Requests (tracking)
+
+Logged-in **Users** (`USER`) and **Advocates** (`ADVOCATE`) can view and search their own help requests and track a status timeline.
+
+#### Rules
+- **Create (`POST /api/help`)**: Publicly accessible (no 401 on missing/invalid tokens). If a valid `USER` or `ADVOCATE` token is provided, the request is linked to `userId` or `advocateId` automatically; otherwise it is created as a guest request.
+- **Lazy Email Linking**: Unowned guest requests (`userId IS NULL AND advocateId IS NULL`) whose `email` matches a logged-in account's **verified** email (`emailVerified === true`, case-insensitive) are automatically linked to that account on their first `my-requests` list or detail call. Accounts with `emailVerified: false` never match or link guest requests.
+- **Own Requests Only**: Tracking endpoints require `USER` or `ADVOCATE` authentication. Searching for or viewing another person's `referenceId` returns `404` `"Request not found."` (identical to a non-existent ID).
+- **Not Included**: User replies, ticket reopening, status-change/reply emails (only the existing request-received acknowledgement email is sent), guest tracking on these endpoints, and multi-message threads.
+
+#### Status Mapping & Timeline Rules
+| Internal `HelpRequestStatus` | API `status` | API `statusLabel` | `timeline` `reached` steps |
+|---|---|---|---|
+| `OPEN` | `RECEIVED` | `Received` | `RECEIVED` |
+| `IN_PROGRESS` | `IN_PROGRESS` | `In progress` | `RECEIVED`, `IN_PROGRESS` |
+| `RESOLVED` / `CLOSED` | `RESOLVED` | `Resolved` | `RECEIVED`, `IN_PROGRESS`, `RESOLVED` |
+| *Unknown* | `RECEIVED` *(logged warning)* | `Received` | `RECEIVED` |
+
+- `inProgressAt` is set once when staff/admin first moves a request to `IN_PROGRESS`; `resolvedAt` is set once when first moved to `RESOLVED` or `CLOSED`. Existing timestamps are never overwritten.
+- **Legacy requests**: Requests created before these columns existed have `inProgressAt: null` and `resolvedAt: null`; `timeline[].reached` still reflects the current `status`, while `at` is `null` for steps reached prior to this change.
+
+#### Never-Returned Fields
+Whitelisted responses strictly exclude: `respondedById`, `respondedByType`, `respondedByName` (staff identity is always masked as `"VakeelSetu Support"`), `userId`, `advocateId`, `acknowledgementEmailSentAt`, `email`, `phoneNumber`, `name`, internal/admin fields, and any other user's data.
+
+#### 1. List My Help Requests
+- **Endpoint:** `GET /api/help/my-requests`
+- **Authentication:** `Bearer <token>` or `auth_token` cookie (`USER` or `ADVOCATE` only)
+- **Rate Limit:** `60` requests/minute per user (`429` when exceeded)
+- **Query Params:**
+  - `status`: `ALL` (default) | `RECEIVED` | `IN_PROGRESS` | `RESOLVED`
+  - `search`: reference ID filter (trimmed, uppercased; exact or prefix match within the user's own requests)
+  - `page`: integer >= 1 (default `1`)
+  - `limit`: integer 1..50 (default `10`, max `50`)
+- **Success Response (`200 OK`):**
+  ```json
+  {
+    "success": true,
+    "requests": [
+      {
+        "referenceId": "VSH-5SVQFS",
+        "submittedAt": "2026-11-28T11:54:00.000Z",
+        "status": "IN_PROGRESS",
+        "statusLabel": "In progress",
+        "hasResponse": true,
+        "lastUpdatedAt": "2026-11-29T06:10:00.000Z"
+      }
+    ],
+    "counts": {
+      "ALL": 3,
+      "RECEIVED": 1,
+      "IN_PROGRESS": 1,
+      "RESOLVED": 1
+    },
+    "pagination": {
+      "page": 1,
+      "limit": 10,
+      "total": 3,
+      "totalPages": 1,
+      "hasNextPage": false
+    }
+  }
+  ```
+
+#### 2. Get My Help Request Detail
+- **Endpoint:** `GET /api/help/my-requests/:referenceId`
+- **Authentication:** `Bearer <token>` or `auth_token` cookie (`USER` or `ADVOCATE` only)
+- **Rate Limit:** `60` requests/minute per user (`429` when exceeded)
+- **Validation:** `:referenceId` is trimmed and uppercased and must match `^[A-Z0-9-]{4,30}$` (`400` otherwise).
+- **Success Response (`200 OK`):**
+  ```json
+  {
+    "success": true,
+    "request": {
+      "referenceId": "VSH-5SVQFS",
+      "submittedAt": "2026-11-28T11:54:00.000Z",
+      "concern": "Unable to download my consultation receipt.",
+      "status": "IN_PROGRESS",
+      "statusLabel": "In progress",
+      "timeline": [
+        { "status": "RECEIVED", "label": "Received", "reached": true, "at": "2026-11-28T11:54:00.000Z" },
+        { "status": "IN_PROGRESS", "label": "In progress", "reached": true, "at": "2026-11-29T06:10:00.000Z" },
+        { "status": "RESOLVED", "label": "Resolved", "reached": false, "at": null }
+      ],
+      "response": {
+        "from": "VakeelSetu Support",
+        "message": "We are reviewing your transaction and will update you shortly.",
+        "respondedAt": "2026-11-29T06:10:00.000Z"
+      },
+      "lastUpdatedAt": "2026-11-29T06:10:00.000Z"
+    }
+  }
+  ```
+  - `response` is `null` when no staff reply has been added yet.
+
+#### Error Responses
+- `400 Bad Request`: invalid `referenceId` format or invalid query parameters.
+- `401 Unauthorized`: missing, expired, or invalid authentication token.
+- `403 Forbidden`: authenticated with a role other than `USER` or `ADVOCATE` (e.g., `ADMIN` or `STAFF`).
+- `404 Not Found`: `{ "success": false, "message": "Request not found." }` (non-existent or belongs to another user).
+- `429 Too Many Requests`: rate limit of 60 requests/minute exceeded.
+
+#### Postman Testing Scenarios (My Help Requests)
+1. **Logged-in user create & list:** Authenticate as a `USER`, call `POST {{BASE_URL}}/api/help`, then `GET {{BASE_URL}}/api/help/my-requests` -> the new request appears at the top.
+2. **Guest create + verified email lazy link:** Submit `POST {{BASE_URL}}/api/help` without a token using the same email as a verified `USER` -> call `GET {{BASE_URL}}/api/help/my-requests` as that user -> the request appears and is now linked.
+3. **Cross-user isolation:** Log in as a different `USER` and call `GET {{BASE_URL}}/api/help/my-requests/{{REFERENCE_ID}}` -> returns `404` `"Request not found."`.
+4. **Status timeline & response:** As Staff/Admin, `PATCH {{BASE_URL}}/api/admin/help/{{ID}}` with `status: "IN_PROGRESS"` -> user detail shows `timeline[1].at` (`inProgressAt`). Staff updates to `status: "RESOLVED"` with a `response` -> user detail shows `status: "RESOLVED"`, `timeline[2].at` (`resolvedAt`), and `response.from: "VakeelSetu Support"`.
+5. **Advocate flow:** Repeat steps 1–4 using an `ADVOCATE` token -> behaves identically.
+6. **Unauthenticated access:** Call `GET {{BASE_URL}}/api/help/my-requests` with no token -> `401 Unauthorized`.
+7. **Case-insensitive reference ID:** Call `GET {{BASE_URL}}/api/help/my-requests/{{lowercase_ref_id}}` -> `200 OK`.
+8. **Guest create regression:** Call `POST {{BASE_URL}}/api/help` with no token (or an invalid token) -> `201 Created` with `referenceId` as before.
+
+---
+
 ## Lawyer Directory - Method: `GET`
 - **Endpoint:** `/api/advocates`
 - **Authentication:** Optional (Supports Guest Users & Authenticated Users)

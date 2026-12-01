@@ -373,6 +373,9 @@ model HelpRequest {
 
   status       HelpRequestStatus @default(OPEN)
 
+  userId       String?
+  advocateId   String?
+
   respondedById   String?
   respondedByType String?
   respondedByName String?
@@ -381,8 +384,12 @@ model HelpRequest {
 
   createdAt    DateTime          @default(now())
   updatedAt    DateTime          @updatedAt
+  inProgressAt DateTime?
+  resolvedAt   DateTime?
   respondedAt  DateTime?
 
+  @@index([userId])
+  @@index([advocateId])
   @@index([email])
   @@index([phoneNumber])
   @@index([status])

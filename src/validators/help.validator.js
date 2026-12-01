@@ -36,3 +36,37 @@ export const adminResponseSchema = z.object({
     errorMap: () => ({ message: 'Please select a valid help request status.' })
   })
 }).strict();
+
+export const myRequestsQuerySchema = z.object({
+  status: z.string()
+    .trim()
+    .transform((val) => val.toUpperCase())
+    .pipe(z.enum(['ALL', 'RECEIVED', 'IN_PROGRESS', 'RESOLVED'], {
+      errorMap: () => ({ message: 'Status must be one of ALL, RECEIVED, IN_PROGRESS, or RESOLVED.' })
+    }))
+    .optional()
+    .default('ALL'),
+  search: z.string()
+    .trim()
+    .max(30, { message: 'Search query cannot exceed 30 characters.' })
+    .optional()
+    .transform((val) => (val ? val.toUpperCase() : undefined)),
+  page: z.coerce.number()
+    .int({ message: 'Page must be an integer.' })
+    .min(1, { message: 'Page must be at least 1.' })
+    .default(1),
+  limit: z.coerce.number()
+    .int({ message: 'Limit must be an integer.' })
+    .min(1, { message: 'Limit must be at least 1.' })
+    .default(10)
+    .transform((val) => Math.min(val, 50))
+});
+
+export const myRequestReferenceParamSchema = z.object({
+  referenceId: z.string({ required_error: 'Reference ID is required.' })
+    .trim()
+    .transform((val) => val.toUpperCase())
+    .pipe(z.string().regex(/^[A-Z0-9-]{4,30}$/, {
+      message: 'Reference ID must be 4-30 characters using only letters, numbers, and hyphens.'
+    }))
+});

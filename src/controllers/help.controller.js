@@ -7,12 +7,17 @@ export const createRequest = async (req, res, next) => {
     const validated = helpValidator.helpRequestSchema.parse(req.body);
     
     const email = (validated.email || req.user?.email || '').toLowerCase().trim();
+    const rawRole = (req.user?.role || req.user?.type || '').toUpperCase();
+    const userId = rawRole === 'USER' ? req.user.id : null;
+    const advocateId = rawRole === 'ADVOCATE' ? req.user.id : null;
 
     const helpRequest = await helpService.createHelpRequest({
       name: validated.name,
       email,
       phoneNumber: validated.phoneNumber,
-      concern: validated.concern
+      concern: validated.concern,
+      userId,
+      advocateId
     });
 
     // Send acknowledgement email (with internal 8s timeout, non-blocking to response)
@@ -132,6 +137,46 @@ export const submitAdminResponse = async (req, res, next) => {
       success: true,
       message: 'Help request response submitted successfully',
       helpRequest
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message
+      });
+    }
+    next(error);
+  }
+};
+
+export const listMyRequests = async (req, res, next) => {
+  try {
+    const validated = helpValidator.myRequestsQuerySchema.parse(req.query);
+    const result = await helpService.listMyHelpRequests(req.user, validated);
+
+    return res.status(200).json({
+      success: true,
+      ...result
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message
+      });
+    }
+    next(error);
+  }
+};
+
+export const getMyRequestDetails = async (req, res, next) => {
+  try {
+    const validated = helpValidator.myRequestReferenceParamSchema.parse(req.params);
+    const request = await helpService.getMyHelpRequestByReferenceId(req.user, validated.referenceId);
+
+    return res.status(200).json({
+      success: true,
+      request
     });
   } catch (error) {
     if (error.statusCode) {
