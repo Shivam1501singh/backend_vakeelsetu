@@ -1,6 +1,11 @@
 import prisma from '../lib/prisma.js';
 import { advocateProfileUpdateSchema } from '../validators/advocate.validator.js';
 import { processAndSaveImage, deleteImageFolder, getSmallVariantUrl } from '../services/imageStorage.service.js';
+import {
+  uploadPrivateImageToCloudinary,
+  getPrivateDocumentSignedUrl,
+  deletePrivateImageFromCloudinary
+} from '../services/cloudinary.service.js';
 import { computeEffectiveOnlineStatus } from '../utils/advocateStatus.js';
 import { formatPricingSummary } from '../services/advocateBooking/pricing.js';
 import {
@@ -70,6 +75,66 @@ export const validateUploadedPhoto = (file) => {
     return { valid: false, status: 400, message: 'File size exceeds the 5MB limit.' };
   }
   return { valid: true };
+};
+
+/**
+ * Shared formatter for advocate verification documents (Bar Council ID card & Enrollment certificate).
+ * Generates 10-minute signed URLs for private Cloudinary assets.
+ * Never exposes publicIds or permanent URLs.
+ */
+export const formatAdvocateDocuments = (advocate) => {
+  const formatSingleDoc = (publicId, format, uploadedAt) => {
+    if (!publicId || !format) {
+      return {
+        uploaded: false,
+        uploadedAt: null,
+        viewUrl: null,
+        viewUrlExpiresAt: null
+      };
+    }
+    const { viewUrl, viewUrlExpiresAt } = getPrivateDocumentSignedUrl(publicId, format, 600);
+    return {
+      uploaded: true,
+      uploadedAt: uploadedAt || null,
+      viewUrl,
+      viewUrlExpiresAt
+    };
+  };
+
+  return {
+    barCouncilIdCard: formatSingleDoc(
+      advocate?.barCouncilIdCardPublicId,
+      advocate?.barCouncilIdCardFormat,
+      advocate?.barCouncilIdCardUploadedAt
+    ),
+    enrollmentCertificate: formatSingleDoc(
+      advocate?.enrollmentCertificatePublicId,
+      advocate?.enrollmentCertificateFormat,
+      advocate?.enrollmentCertificateUploadedAt
+    ),
+    canChange: advocate?.approvalStatus !== 'APPROVED'
+  };
+};
+
+/**
+ * Strips sensitive / internal fields before spreading advocate into responses.
+ */
+export const stripSensitiveAdvocateFields = (advocate) => {
+  const {
+    passwordHash,
+    aadhaarNumber,
+    officePhotoPublicId,
+    pendingOfficeChange,
+    pendingProfileChange,
+    barCouncilIdCardPublicId,
+    barCouncilIdCardFormat,
+    barCouncilIdCardUploadedAt,
+    enrollmentCertificatePublicId,
+    enrollmentCertificateFormat,
+    enrollmentCertificateUploadedAt,
+    ...safeAdvocate
+  } = advocate;
+  return safeAdvocate;
 };
 
 /**
@@ -195,18 +260,11 @@ export const getProfile = async (req, res, next) => {
       });
     }
 
-    // Exclude passwordHash, aadhaarNumber, officePhotoPublicId, and legacy fee columns
-    const {
-      passwordHash,
-      aadhaarNumber,
-      officePhotoPublicId,
-      pendingOfficeChange,
-      pendingProfileChange,
-      ...safeAdvocate
-    } = advocate;
+    const safeAdvocate = stripSensitiveAdvocateFields(advocate);
     const officeDetails = formatOfficeDetails(advocate);
     const profileChange = formatProfileChange(advocate);
     const pricing = formatPricingSummary(advocate);
+    const documents = formatAdvocateDocuments(advocate);
 
     return res.status(200).json({
       success: true,
@@ -218,6 +276,7 @@ export const getProfile = async (req, res, next) => {
         officeVisitDurationMinutes: advocate.officeVisitDurationMinutes !== null ? advocate.officeVisitDurationMinutes : null,
         pricing,
         ...officeDetails,
+        documents,
         profileChange,
         isOnline: computeEffectiveOnlineStatus(advocate.isOnline, advocate.lastSeenAt),
         lastSeenAt: advocate.lastSeenAt,
@@ -250,6 +309,23 @@ export const checkIsProfileComplete = (advocate) => {
   const hasPincode = !!(advocate.pincode && advocate.pincode.trim());
 
   return hasName && hasPhone && hasBarId && hasPhoto && hasLawType && hasExp && hasAbout && hasCity && hasState && hasPincode;
+};
+
+const getMissingSubmitFields = (advocate) => {
+  const missing = [];
+  if (!(advocate.fullName && advocate.fullName.trim())) missing.push('fullName');
+  if (!(advocate.phone && advocate.phone.trim())) missing.push('phone');
+  if (!(advocate.barCouncilId && advocate.barCouncilId.trim())) missing.push('barCouncilId');
+  if (!(advocate.profilePhotoUrl && advocate.profilePhotoUrl.trim())) missing.push('profilePhoto');
+  if (!(advocate.bestPracticeArea || (advocate.practiceAreas && advocate.practiceAreas.length > 0))) missing.push('practiceArea');
+  if (advocate.experienceYears === null || advocate.experienceYears === undefined) missing.push('experienceYears');
+  if (!(advocate.about && advocate.about.trim())) missing.push('about');
+  if (!(advocate.city && advocate.city.trim())) missing.push('city');
+  if (!(advocate.state && advocate.state.trim())) missing.push('state');
+  if (!(advocate.pincode && advocate.pincode.trim())) missing.push('pincode');
+  if (!advocate.barCouncilIdCardPublicId) missing.push('barCouncilIdCard');
+  if (!advocate.enrollmentCertificatePublicId) missing.push('enrollmentCertificate');
+  return missing;
 };
 
 /**
@@ -324,10 +400,12 @@ export const submitForApproval = async (req, res, next) => {
       });
     }
 
-    if (!checkIsProfileComplete(advocate)) {
+    const missingFields = getMissingSubmitFields(advocate);
+    if (!checkIsProfileComplete(advocate) || missingFields.length > 0) {
       return res.status(400).json({
         success: false,
-        message: 'Please complete your Advocate profile before submitting it for approval'
+        message: 'Please complete your Advocate profile before submitting it for approval',
+        missingFields
       });
     }
 
@@ -723,14 +801,7 @@ export const updateProfile = async (req, res, next) => {
         await deleteImageFolder(pId).catch(() => {});
       }
 
-      const {
-        passwordHash,
-        aadhaarNumber,
-        officePhotoPublicId: _opId,
-        pendingOfficeChange: _poc,
-        pendingProfileChange: _ppc,
-        ...safeAdvocate
-      } = updatedAdvocate;
+      const safeAdvocate = stripSensitiveAdvocateFields(updatedAdvocate);
       const officeDetails = formatOfficeDetails(updatedAdvocate);
       const pricing = formatPricingSummary(updatedAdvocate);
 
@@ -850,14 +921,7 @@ export const updateProfile = async (req, res, next) => {
       await deleteImageFolder(pId).catch(() => {});
     }
 
-    const {
-      passwordHash,
-      aadhaarNumber,
-      officePhotoPublicId: _opId,
-      pendingOfficeChange: _poc,
-      pendingProfileChange: _ppc,
-      ...safeAdvocate
-    } = updatedAdvocate;
+    const safeAdvocate = stripSensitiveAdvocateFields(updatedAdvocate);
     const officeDetails = formatOfficeDetails(updatedAdvocate);
     const profileChange = formatProfileChange(updatedAdvocate);
     const pricing = formatPricingSummary(updatedAdvocate);
@@ -952,14 +1016,7 @@ export const uploadProfilePhoto = async (req, res, next) => {
         await deleteImageFolder(oldDraftPublicId).catch(() => {});
       }
 
-      const {
-        passwordHash,
-        aadhaarNumber,
-        officePhotoPublicId: _opId,
-        pendingOfficeChange: _poc,
-        pendingProfileChange: _ppc,
-        ...safeAdvocate
-      } = updatedAdvocate;
+      const safeAdvocate = stripSensitiveAdvocateFields(updatedAdvocate);
       const officeDetails = formatOfficeDetails(updatedAdvocate);
       const pricing = formatPricingSummary(updatedAdvocate);
 
@@ -1002,14 +1059,7 @@ export const uploadProfilePhoto = async (req, res, next) => {
         await deleteImageFolder(oldPublicId).catch(() => {});
       }
 
-      const {
-        passwordHash,
-        aadhaarNumber,
-        officePhotoPublicId: _opId,
-        pendingOfficeChange: _poc,
-        pendingProfileChange: _ppc,
-        ...safeAdvocate
-      } = updatedAdvocate;
+      const safeAdvocate = stripSensitiveAdvocateFields(updatedAdvocate);
       const officeDetails = formatOfficeDetails(updatedAdvocate);
       const pricing = formatPricingSummary(updatedAdvocate);
 
@@ -1143,6 +1193,112 @@ export const getVerificationStatus = async (req, res, next) => {
     }
 
     return res.status(200).json(pendingResponse);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Upload Bar Council ID card and/or Enrollment certificate (private Cloudinary assets).
+ * POST /api/advocate/profile/documents
+ */
+export const uploadDocuments = async (req, res, next) => {
+  try {
+    if (!req.user || (req.user.type !== 'advocate' && req.user.role !== 'ADVOCATE')) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access forbidden. Advocate role required.'
+      });
+    }
+
+    const idCardFile = req.files?.barCouncilIdCard?.[0] || null;
+    const certFile = req.files?.enrollmentCertificate?.[0] || null;
+
+    if (!idCardFile && !certFile) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please upload at least one document.'
+      });
+    }
+
+    const advocate = await prisma.advocate.findUnique({
+      where: { id: req.user.id }
+    });
+
+    if (!advocate) {
+      return res.status(404).json({
+        success: false,
+        message: 'Advocate profile not found.'
+      });
+    }
+
+    if (advocate.approvalStatus === 'APPROVED') {
+      return res.status(409).json({
+        success: false,
+        message: "Documents can't be changed after your profile is approved."
+      });
+    }
+
+    if (idCardFile) {
+      const v = validateUploadedPhoto(idCardFile);
+      if (!v.valid) {
+        return res.status(v.status).json({
+          success: false,
+          message: `Bar Council ID card: ${v.message}`
+        });
+      }
+    }
+
+    if (certFile) {
+      const v = validateUploadedPhoto(certFile);
+      if (!v.valid) {
+        return res.status(v.status).json({
+          success: false,
+          message: `Enrollment certificate: ${v.message}`
+        });
+      }
+    }
+
+    const baseFolder = process.env.CLOUDINARY_FOLDER || 'advocates';
+    const docFolder = `${baseFolder}/documents/${advocate.id}`;
+    const now = new Date();
+    const updateData = {};
+    const oldPublicIdsToDelete = [];
+
+    if (idCardFile) {
+      const uploaded = await uploadPrivateImageToCloudinary(idCardFile.buffer, docFolder);
+      if (advocate.barCouncilIdCardPublicId && advocate.barCouncilIdCardPublicId !== uploaded.publicId) {
+        oldPublicIdsToDelete.push(advocate.barCouncilIdCardPublicId);
+      }
+      updateData.barCouncilIdCardPublicId = uploaded.publicId;
+      updateData.barCouncilIdCardFormat = uploaded.format;
+      updateData.barCouncilIdCardUploadedAt = now;
+    }
+
+    if (certFile) {
+      const uploaded = await uploadPrivateImageToCloudinary(certFile.buffer, docFolder);
+      if (advocate.enrollmentCertificatePublicId && advocate.enrollmentCertificatePublicId !== uploaded.publicId) {
+        oldPublicIdsToDelete.push(advocate.enrollmentCertificatePublicId);
+      }
+      updateData.enrollmentCertificatePublicId = uploaded.publicId;
+      updateData.enrollmentCertificateFormat = uploaded.format;
+      updateData.enrollmentCertificateUploadedAt = now;
+    }
+
+    const updatedAdvocate = await prisma.advocate.update({
+      where: { id: advocate.id },
+      data: updateData
+    });
+
+    for (const oldId of oldPublicIdsToDelete) {
+      await deletePrivateImageFromCloudinary(oldId).catch(() => {});
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Documents uploaded.',
+      documents: formatAdvocateDocuments(updatedAdvocate)
+    });
   } catch (error) {
     next(error);
   }

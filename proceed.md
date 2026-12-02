@@ -1,238 +1,201 @@
-# My Help Requests — Implementation Plan (`proceed.md`)
+# Advocate Documents — Implementation Plan (`proceed.md`)
 
 **Database Host:** `ep-weathered-hat-b47xszyr-pooler.c-6.us-east-2.aws.neon.tech`
+**Installed Cloudinary SDK:** `cloudinary@2.10.0`
 
 > [!CAUTION]
-> **Production DB Guardrail:** Do **not** create test records on the shared Neon database. All unit tests will use stubbed Prisma. Migration SQL will be generated via `prisma migrate diff` and shown for explicit `"OK"` before running `npx prisma migrate deploy`.
+> **Production DB & Storage Guardrails:**
+> - Do **not** create test records on the shared Neon database.
+> - Do **not** perform real Cloudinary uploads in tests (stub Cloudinary & Prisma).
+> - Migration SQL will be generated via `prisma migrate diff` and shown for explicit `"OK"` before running `npx prisma migrate deploy`.
 
 ---
 
 ## 1. Codebase Findings (`file:line`)
 
-### `HelpRequest` Model (`prisma/schema.prisma:364-390`)
-- **Reference ID:** `referenceId String @unique` (`prisma/schema.prisma:366`)
-- **Timestamps:** `createdAt DateTime @default(now())` (`prisma/schema.prisma:382`), `updatedAt DateTime @updatedAt` (`prisma/schema.prisma:383`)
-- **Subject / Category:** **None** — `HelpRequest` does not have a `subject` or `category` column. Per spec, `subject` will be omitted from list and detail responses.
-- **Concern (user text):** `concern String @db.Text` (`prisma/schema.prisma:371`)
-- **Submitter fields:** `name String` (`:368`), `email String` (`:369`, already indexed via `@@index([email])` at `:386`), `phoneNumber String @default("")` (`:370`)
-- **Status enum:** `status HelpRequestStatus @default(OPEN)` (`prisma/schema.prisma:374`); `enum HelpRequestStatus` (`prisma/schema.prisma:357-362`) has values `OPEN`, `IN_PROGRESS`, `RESOLVED`, `CLOSED`.
-- **Staff response:** `response String? @db.Text` (`prisma/schema.prisma:372`), `respondedAt DateTime?` (`prisma/schema.prisma:384`). Responder audit fields: `respondedById`, `respondedByType`, `respondedByName` (`prisma/schema.prisma:376-378`).
-- **Owner link:** **None** currently (`userId` and `advocateId` do not exist yet).
+### Complete Profile Flow (`src/controllers/advocate.profile.controller.js`, `src/routes/advocate.profile.routes.js`)
+- **`GET /api/advocate/profile`** (`advocate.profile.routes.js:13`) → `getProfile` (`advocate.profile.controller.js:178-235`):
+  - Destructures `passwordHash`, `aadhaarNumber`, `officePhotoPublicId`, `pendingOfficeChange`, `pendingProfileChange` out of `advocate` and spreads `...safeAdvocate`.
+  - **Important:** Because it spreads `...safeAdvocate`, all 6 new document columns (`*PublicId`, `*Format`, `*UploadedAt`) must also be destructured out and replaced by the formatted `documents` object.
+- **`PATCH /api/advocate/profile`** (`advocate.profile.routes.js:15-23`) → `updateProfile` (`advocate.profile.controller.js:582-888`): accepts JSON or `multipart/form-data` (`profilePhoto`, `officePhoto`).
+- **`POST /api/advocate/profile/photo`** (`advocate.profile.routes.js:24`) → `uploadProfilePhoto` (`advocate.profile.controller.js:894-1030`): validates via `validateUploadedPhoto(req.file)`.
+- **`POST /api/advocate/profile/submit-for-approval`** (`advocate.profile.routes.js:25`) → `submitForApproval` (`advocate.profile.controller.js:259-342`):
+  - Checks `checkIsProfileComplete(advocate)` (`:240-253`). If incomplete, returns `400` `{ success: false, message: 'Please complete your Advocate profile before submitting it for approval' }`.
+  - Existing `missingFields` convention in codebase (`src/services/auth.service.js:476`, `src/controllers/advocate.auth.controller.js:222-226`) returns `{ success: false, message, missingFields: [...] }`.
+- **`validateUploadedPhoto(file)`** (`advocate.profile.controller.js:60-73`):
+  - Allowed MIME types: `image/jpeg`, `image/jpg`, `image/png`, `image/webp`.
+  - Max size: `5 * 1024 * 1024` (5 MB).
 
-### Create Endpoint
-- **Route:** `POST /api/help` (`src/routes/help.routes.js:10`, mounted at `/api/help` in `src/server.js:132`)
-- **Auth:** Currently public with no auth middleware (`src/routes/help.routes.js:10`). `src/controllers/help.controller.js:9` already checks `validated.email || req.user?.email`, which will now be populated when a valid token is sent via `optionalAuth`.
-- **Rate limit:** `helpLimiter` (`src/middleware/rate-limit.middleware.js:54-63`) — 5 requests per 15 minutes per IP.
+### Cloudinary Service & SDK Proof (`src/services/cloudinary.service.js`, `cloudinary@2.10.0`)
+- `uploadBufferToCloudinary` (`cloudinary.service.js:16-43`) uses `cloudinary.uploader.upload_stream({ folder, resource_type: 'image' }, ...)`.
+- `deleteFromCloudinary` (`cloudinary.service.js:50-57`) calls `cloudinary.uploader.destroy(publicId)`.
+- **Private upload & 10-minute expiring signed URL proof from `cloudinary@2.10.0`:**
+  - `node_modules/cloudinary/lib/utils/index.js:1212-1222`:
+    ```js
+    function private_download_url(public_id, format, options = {}) {
+      let params = exports.sign_request({
+        timestamp: options.timestamp || exports.timestamp(),
+        public_id: public_id,
+        format: format,
+        type: options.type,
+        attachment: options.attachment,
+        expires_at: options.expires_at
+      }, options);
+      return exports.api_url("download", options) + "?" + querystring.stringify(params);
+    }
+    ```
+  - `node_modules/cloudinary/types/index.d.ts:971-976`:
+    `private_download_url(publicID: string, format: string, options: Partial<{ resource_type: ResourceType; type: DeliveryType; expires_at: number; attachment: boolean; }>)`
+  - **Upload:** `cloudinary.uploader.upload_stream({ folder: \`advocates/documents/\${advocateId}\`, resource_type: 'image', type: 'private' }, ...)` returns `public_id` and `format`.
+  - **View URL (10-min expiry):** `cloudinary.utils.private_download_url(publicId, format, { resource_type: 'image', type: 'private', expires_at: Math.floor(Date.now() / 1000) + 600 })`.
+  - **Delete:** `cloudinary.uploader.destroy(publicId, { resource_type: 'image', type: 'private' })`.
+  - **Open Question Answer:** Installed `cloudinary@2.10.0` natively supports `type: 'private'` uploads and `cloudinary.utils.private_download_url` with `expires_at` (no fallback proxy needed).
 
-### Staff / Admin Status Update & Response Paths
-- **Single code path:**
-  - Route: `PATCH /api/admin/help/:id` (`src/routes/help.routes.js:16`, mounted at `/api/admin/help` in `src/server.js:133`), protected by `requireAuth`, `requirePermission('help:respond')`, `generalLimiter`.
-  - Controller: `submitAdminResponse` (`src/controllers/help.controller.js:101-145`).
-  - Service: `respondToHelpRequest` (`src/services/help.service.js:171-198`).
-- No other code paths modify `HelpRequest.status` or `HelpRequest.response` (the only other `prisma.helpRequest.update` / `updateMany` is in `src/services/email.service.js:826,869` for `acknowledgementEmailSentAt`).
+### Admin Advocate Review Endpoints (`src/routes/admin.routes.js`, `src/controllers/admin.controller.js`)
+- `GET /api/admin/advocates` (`admin.routes.js:29`, perm `advocates:view`) → `listAdvocates` (`admin.controller.js:669-727`)
+- `GET /api/admin/advocates/pending` (`admin.routes.js:26`, perm `advocates:view`) → `listPendingAdvocates` (`admin.controller.js:733-795`)
+- `GET /api/admin/advocates/rejected` (`admin.routes.js:27`, perm `advocates:view`) → `listRejectedAdvocates` (`admin.controller.js:962-1054`)
+- `GET /api/admin/advocates/:advocateId` (`admin.routes.js:30`, perm `advocates:view`) → `getAdvocateReviewProfile` (`admin.controller.js:1060-1097`) via `formatAdvocateReviewData` (`admin.controller.js:894-956`)
+- `PATCH /api/admin/advocates/:advocateId/approve` (`admin.routes.js:35`, perm `advocates:approve`)
+- `PATCH /api/admin/advocates/:advocateId/reject` (`admin.routes.js:36`, perm `advocates:reject`)
 
-### `User` and `Advocate` Email Verification Fields
-- `User` (`prisma/schema.prisma:108-134`): `email String @unique` (`:111`), `emailVerified Boolean @default(true)` (`:116`).
-- `Advocate` (`prisma/schema.prisma:220-324`): `email String @unique` (`:230`), `emailVerified Boolean @default(false)` (`:231`).
-- **Note on `req.user`:** `getCurrentUserProfile` (`src/services/auth.service.js:839-973`) does **not** currently copy `emailVerified` onto `req.user` for `USER` or `ADVOCATE`. To keep changes strictly inside the help request files, `help.service.js` will read `req.user.emailVerified` if present and otherwise fetch `emailVerified` (and `email`) from `prisma.user` / `prisma.advocate` by `id`.
-
-### Auth Middleware (`src/middleware/auth.middleware.js`)
-- `optionalAuth` exists at `src/middleware/auth.middleware.js:50-72`: extracts `auth_token` cookie or `Authorization: Bearer <token>`, verifies JWT, loads `getCurrentUserProfile`, sets `req.user` if valid, and **never returns 401** on missing/invalid tokens.
-- `requireAuth` (`src/middleware/auth.middleware.js:4-48`) and `requireRole` (`src/middleware/auth.middleware.js:76-110`):
-  - **Important note on `requireRole`:** `requireRole` (`src/middleware/auth.middleware.js:90-92`) explicitly allows `ADMIN` through for any role list. To ensure `ADMIN` and `STAFF` receive `403` on `/api/help/my-requests*`, `help.routes.js` will pair `requireRole('USER', 'ADVOCATE')` with an explicit guard (or controller check) allowing only `USER` and `ADVOCATE`.
+### Public Profile/List & Account Deletion
+- **Public list/detail** (`src/services/advocate.service.js:132-702`): `listAdvocates` uses explicit `select: selectFields`; `getAdvocateDetailsPublic` returns an explicit object literal. Neither exposes raw columns.
+- **Deletion cleanup** (`src/services/advocateDeletion.service.js:152-192`): `finalizeAdvocateDeletion` wraps each `deleteImageFolder(...)` in `try/catch` inside the transaction without failing deletion on cleanup errors.
 
 ---
 
 ## 2. Design Overview
 
 ### Task 1 — Schema (`prisma/schema.prisma`)
-Add nullable ownership and status-transition timestamp columns to `model HelpRequest` (`@@index([email])` already exists at line 386):
+Add 6 nullable columns to `model Advocate`:
 ```prisma
-  userId       String?
-  advocateId   String?
-  inProgressAt DateTime?
-  resolvedAt   DateTime?
-
-  @@index([userId])
-  @@index([advocateId])
+  barCouncilIdCardPublicId        String?
+  barCouncilIdCardFormat          String?
+  barCouncilIdCardUploadedAt      DateTime?
+  enrollmentCertificatePublicId   String?
+  enrollmentCertificateFormat     String?
+  enrollmentCertificateUploadedAt DateTime?
 ```
-- No backfill of `inProgressAt` / `resolvedAt` for existing rows.
 
-### Task 2 — Link on Create (`POST /api/help`)
-- Add `optionalAuth` before `helpController.createRequest` in `src/routes/help.routes.js`.
-- In `helpController.createRequest` and `helpService.createHelpRequest`:
-  - If `req.user` has role/type `USER` -> set `userId = req.user.id`.
-  - If `req.user` has role/type `ADVOCATE` -> set `advocateId = req.user.id`.
-  - Otherwise (guest, invalid/missing token, or other roles) -> leave `userId` and `advocateId` as `null`.
-- Create request validation and `201` response remain unchanged.
+### Task 2 — Upload Endpoint (`POST /api/advocate/profile/documents`)
+- Route in `src/routes/advocate.profile.routes.js`:
+  `router.post('/documents', generalLimiter, upload.fields([{ name: 'barCouncilIdCard', maxCount: 1 }, { name: 'enrollmentCertificate', maxCount: 1 }]), advocateProfileController.uploadDocuments);`
+- Controller `uploadDocuments`:
+  1. Require `req.user?.type === 'advocate'` (else `403`).
+  2. Require at least one of `barCouncilIdCard` or `enrollmentCertificate` in `req.files` (else `400` `"Please upload at least one document."`).
+  3. Fetch advocate; if not found → `404`.
+  4. If `advocate.approvalStatus === 'APPROVED'` → `409` `"Documents can't be changed after your profile is approved."`.
+  5. Validate each provided file with `validateUploadedPhoto(file)`; on failure return `400` with field-specific message (e.g. `Bar Council ID card: ...` / `Enrollment certificate: ...`).
+  6. Upload each provided file via `uploadPrivateImageToCloudinary(file.buffer, advocate.id)` into `advocates/documents/${advocate.id}`.
+  7. In one `prisma.advocate.update`, save `*PublicId`, `*Format`, `*UploadedAt` for the uploaded field(s).
+  8. **After** DB update succeeds, delete replaced previous private asset(s) via `deletePrivateImageFromCloudinary(oldPublicId)` (best-effort, errors logged without failing request and without logging `publicId` or URLs).
+  9. Return `200` `{ success: true, message: 'Documents uploaded.', documents: formatAdvocateDocuments(updatedAdvocate) }`.
 
-### Task 3 — Status Dates (`respondToHelpRequest` in `src/services/help.service.js`)
-- In `respondToHelpRequest(id, { response, status, responder })`:
-  - If `status === 'IN_PROGRESS'` and `helpRequest.inProgressAt == null`, set `updateData.inProgressAt = new Date()`.
-  - If `(status === 'RESOLVED' || status === 'CLOSED')` and `helpRequest.resolvedAt == null`, set `updateData.resolvedAt = new Date()`.
-  - Never overwrite existing `inProgressAt` or `resolvedAt`.
-  - All other behaviour and response shapes of `PATCH /api/admin/help/:id` remain unchanged.
+### Task 3 — Submit for Approval (`submitForApproval`)
+- Keep `checkIsProfileComplete(advocate)` untouched.
+- In `submitForApproval` (for non-APPROVED advocates):
+  - Compute `missingFields` across profile completeness fields + `barCouncilIdCard` (`!advocate.barCouncilIdCardPublicId`) + `enrollmentCertificate` (`!advocate.enrollmentCertificatePublicId`).
+  - If `missingFields.length > 0`, return `400` `{ success: false, message: 'Please complete your Advocate profile before submitting it for approval', missingFields }`.
 
-### Task 4 — User/Advocate Endpoints (`src/routes/help.routes.js`, `help.controller.js`, `help.service.js`, `help.validator.js`)
-- **Auth & Role Guard:** `requireAuth`, `requireRole('USER', 'ADVOCATE')`, plus explicit check rejecting non-`USER`/`ADVOCATE` (e.g., `ADMIN`, `STAFF`) with `403`.
-- **Rate Limit:** Per-user `express-rate-limit` (`60` requests per `60_000` ms, keyed by `${role}:${userId}`) returning `429` in `src/routes/help.routes.js`.
-- **Owner Filter & Lazy Linking:**
-  - Resolve `{ actorType, id, verifiedEmail }`: `verifiedEmail` is non-null only when the account's `emailVerified === true`.
-  - `buildOwnerWhere`:
-    - `USER`: `userId = id` OR (`userId IS NULL AND advocateId IS NULL AND email = verifiedEmail` case-insensitive) — if `verifiedEmail` is null, only `userId = id`.
-    - `ADVOCATE`: same with `advocateId = id`.
-  - `linkGuestRequestsByVerifiedEmail`: if `verifiedEmail` is present, run `prisma.helpRequest.updateMany` setting `userId` (or `advocateId`) where `userId: null, advocateId: null, email: { equals: verifiedEmail, mode: 'insensitive' }` on list/detail calls.
-- **`GET /api/help/my-requests`:**
-  - Query params validated by Zod: `status` (`ALL | RECEIVED | IN_PROGRESS | RESOLVED`, default `ALL`), `search` (trimmed & uppercased; exact or prefix match on `referenceId` via `startsWith` within owner filter), `page` (int >= 1, default `1`), `limit` (int 1..50, default `10`).
-  - `counts`: `{ ALL, RECEIVED, IN_PROGRESS, RESOLVED }` across the owner's requests.
-  - Ordered by `createdAt: 'desc'`.
-  - Whitelist formatter per item: `referenceId`, `submittedAt`, `status`, `statusLabel`, `hasResponse`, `lastUpdatedAt` (`subject` omitted as model has no `subject` field).
-- **`GET /api/help/my-requests/:referenceId`:**
-  - Param validated by Zod: trim + uppercase, must match `^[A-Z0-9-]{4,30}$`, else `400`.
-  - Queried with owner filter + `referenceId`; if not found (including another user's request), return `404` `"Request not found."`.
-  - Whitelist formatter: `referenceId`, `submittedAt`, `concern`, `status`, `statusLabel`, `timeline`, `response`, `lastUpdatedAt`.
-  - `response`: `null` when `!helpRequest.response`; otherwise `{ from: 'VakeelSetu Support', message: helpRequest.response, respondedAt: helpRequest.respondedAt }`.
-  - Never returns `respondedById`, `respondedByType`, `respondedByName`, `userId`, `advocateId`, `acknowledgementEmailSentAt`, `email`, `phoneNumber`, or `name`.
+### Task 4 — Viewing (`formatAdvocateDocuments`)
+- Shared helper `formatAdvocateDocuments(advocate)` (exported from `advocate.profile.controller.js` and reused in `admin.controller.js`):
+  - For each document (`barCouncilIdCard`, `enrollmentCertificate`):
+    - If `publicId` & `format` exist: generate 10-min signed URL (`expires_at = Math.floor(Date.now() / 1000) + 600`, `viewUrlExpiresAt = new Date(expiresAt * 1000).toISOString()`).
+    - Else: `{ uploaded: false, uploadedAt: null, viewUrl: null, viewUrlExpiresAt: null }`.
+  - `canChange: advocate.approvalStatus !== 'APPROVED'`.
+- **Where used:**
+  - `GET /api/advocate/profile` (and `updateProfile` / `uploadProfilePhoto` safe responses): strip raw 6 document columns, include `documents: formatAdvocateDocuments(advocate)`.
+  - `GET /api/admin/advocates/:advocateId` (`formatAdvocateReviewData`): strip raw 6 document columns, include `documents: formatAdvocateDocuments(advocate)`.
+  - `GET /api/admin/advocates/pending` & `GET /api/admin/advocates/rejected`: include `documentsUploaded: { barCouncilIdCard: Boolean(adv.barCouncilIdCardPublicId), enrollmentCertificate: Boolean(adv.enrollmentCertificatePublicId) }` (no URLs).
+  - Public profile/list & booking endpoints: untouched, never include any document fields.
+- Never log `publicId`s or signed URLs.
 
----
-
-## 3. Status Mapping Table
-
-| DB `HelpRequestStatus` | API `status` | API `statusLabel` | Timeline `reached` Steps |
-|---|---|---|---|
-| `OPEN` | `RECEIVED` | `"Received"` | `RECEIVED` (`true`) |
-| `IN_PROGRESS` | `IN_PROGRESS` | `"In progress"` | `RECEIVED` (`true`), `IN_PROGRESS` (`true`) |
-| `RESOLVED` | `RESOLVED` | `"Resolved"` | `RECEIVED` (`true`), `IN_PROGRESS` (`true`), `RESOLVED` (`true`) |
-| `CLOSED` | `RESOLVED` | `"Resolved"` | `RECEIVED` (`true`), `IN_PROGRESS` (`true`), `RESOLVED` (`true`) |
-| *Unknown / unexpected* | `RECEIVED` (+ `console.warn`) | `"Received"` | `RECEIVED` (`true`) |
-
-Timeline `at` timestamps:
-- `RECEIVED`: `helpRequest.createdAt`
-- `IN_PROGRESS`: `helpRequest.inProgressAt ?? null`
-- `RESOLVED`: `helpRequest.resolvedAt ?? null`
+### Task 5 — Deletion Cleanup (`src/services/advocateDeletion.service.js`)
+- In `finalizeAdvocateDeletion`, after `tx.advocate.delete`, delete `advocate.barCouncilIdCardPublicId` and `advocate.enrollmentCertificatePublicId` via `deletePrivateImageFromCloudinary` with `try/catch` (never fail deletion on cleanup error, never log `publicId`).
 
 ---
 
-## 4. Migration SQL
+## 3. Migration SQL
 
-Target migration folder: `prisma/migrations/20261201161000_add_help_request_owner_and_status_dates/migration.sql` (generated via `npx prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --script`).
+Target folder: `prisma/migrations/20261202124000_add_advocate_documents/migration.sql` (generated via `prisma migrate diff`).
 
 Expected SQL:
 ```sql
 -- AlterTable
-ALTER TABLE "HelpRequest" ADD COLUMN "userId" TEXT,
-ADD COLUMN "advocateId" TEXT,
-ADD COLUMN "inProgressAt" TIMESTAMP(3),
-ADD COLUMN "resolvedAt" TIMESTAMP(3);
-
--- CreateIndex
-CREATE INDEX "HelpRequest_userId_idx" ON "HelpRequest"("userId");
-
--- CreateIndex
-CREATE INDEX "HelpRequest_advocateId_idx" ON "HelpRequest"("advocateId");
+ALTER TABLE "Advocate" ADD COLUMN "barCouncilIdCardFormat" TEXT,
+ADD COLUMN "barCouncilIdCardPublicId" TEXT,
+ADD COLUMN "barCouncilIdCardUploadedAt" TIMESTAMP(3),
+ADD COLUMN "enrollmentCertificateFormat" TEXT,
+ADD COLUMN "enrollmentCertificatePublicId" TEXT,
+ADD COLUMN "enrollmentCertificateUploadedAt" TIMESTAMP(3);
 ```
 
 ---
 
-## 5. Files to Change
+## 4. Files to Change
 
-- `prisma/schema.prisma` — add `userId`, `advocateId`, `inProgressAt`, `resolvedAt` and indexes on `userId`, `advocateId` to `HelpRequest`.
-- `prisma/migrations/20261201161000_add_help_request_owner_and_status_dates/migration.sql` — additive migration SQL.
-- `src/routes/help.routes.js` — add `optionalAuth` to `POST /`; add `GET /my-requests` and `GET /my-requests/:referenceId` with `requireAuth`, `requireRole('USER', 'ADVOCATE')`, explicit USER/ADVOCATE guard, and 60 req/min per-user rate limiter.
-- `src/validators/help.validator.js` — add Zod schemas for `myRequestsQuerySchema` and `myRequestReferenceParamSchema`.
-- `src/controllers/help.controller.js` — pass optional `userId` / `advocateId` on create; add `listMyRequests` and `getMyRequestDetails`.
-- `src/services/help.service.js` — link owner on create; set `inProgressAt`/`resolvedAt` once in `respondToHelpRequest`; add owner filter, lazy verified-email linking, status mapping, timeline builder, whitelist formatters, `listMyHelpRequests`, and `getMyHelpRequestByReferenceId`.
-- `README.md` — add **"My Help Requests (tracking)"** documentation & Postman flows.
-- `tests/myHelpRequests.test.js` — stubbed Prisma unit tests (no DB writes).
+- `prisma/schema.prisma` — add 6 nullable document columns to `Advocate`.
+- `prisma/migrations/20261202124000_add_advocate_documents/migration.sql` — additive migration SQL.
+- `src/services/cloudinary.service.js` — add `uploadPrivateImageToCloudinary`, `getPrivateDocumentSignedUrl`, `deletePrivateImageFromCloudinary` (with optional client injection for unit tests).
+- `src/routes/advocate.profile.routes.js` — add `POST /documents` route with `generalLimiter` and `upload.fields(...)`.
+- `src/controllers/advocate.profile.controller.js` — add `formatAdvocateDocuments`, `uploadDocuments`, strip raw document columns in profile responses, add `documents` to `getProfile`, and enforce required documents + `missingFields` in `submitForApproval`.
+- `src/controllers/admin.controller.js` — strip raw document columns & add `documents` in `formatAdvocateReviewData`; add `documentsUploaded` booleans in `listPendingAdvocates` and `listRejectedAdvocates`.
+- `src/services/advocateDeletion.service.js` — clean up both private document assets on permanent advocate deletion.
+- `README.md` — add **"Advocate Documents (Bar Council ID card + Enrollment certificate)"** section.
+- `tests/advocateDocuments.test.js` — stubbed Prisma + Cloudinary unit tests.
 
 ---
 
-## 6. Request / Response Samples
+## 5. Request / Response Samples
 
-### `GET /api/help/my-requests?status=ALL&search=VSH&page=1&limit=10`
+### `POST /api/advocate/profile/documents` (`multipart/form-data`)
 **Response (`200 OK`):**
 ```json
 {
   "success": true,
-  "requests": [
-    {
-      "referenceId": "VSH-5SVQFS",
-      "submittedAt": "2026-11-28T11:54:00.000Z",
-      "status": "IN_PROGRESS",
-      "statusLabel": "In progress",
-      "hasResponse": true,
-      "lastUpdatedAt": "2026-11-29T06:10:00.000Z"
-    }
-  ],
-  "counts": {
-    "ALL": 3,
-    "RECEIVED": 1,
-    "IN_PROGRESS": 1,
-    "RESOLVED": 1
-  },
-  "pagination": {
-    "page": 1,
-    "limit": 10,
-    "total": 1,
-    "totalPages": 1,
-    "hasNextPage": false
-  }
-}
-```
-
-### `GET /api/help/my-requests/VSH-5SVQFS`
-**Response (`200 OK`):**
-```json
-{
-  "success": true,
-  "request": {
-    "referenceId": "VSH-5SVQFS",
-    "submittedAt": "2026-11-28T11:54:00.000Z",
-    "concern": "Unable to download payment receipt for my consultation.",
-    "status": "IN_PROGRESS",
-    "statusLabel": "In progress",
-    "timeline": [
-      {
-        "status": "RECEIVED",
-        "label": "Received",
-        "reached": true,
-        "at": "2026-11-28T11:54:00.000Z"
-      },
-      {
-        "status": "IN_PROGRESS",
-        "label": "In progress",
-        "reached": true,
-        "at": "2026-11-29T06:10:00.000Z"
-      },
-      {
-        "status": "RESOLVED",
-        "label": "Resolved",
-        "reached": false,
-        "at": null
-      }
-    ],
-    "response": {
-      "from": "VakeelSetu Support",
-      "message": "We are reviewing your transaction and will update you shortly.",
-      "respondedAt": "2026-11-29T06:10:00.000Z"
+  "message": "Documents uploaded.",
+  "documents": {
+    "barCouncilIdCard": {
+      "uploaded": true,
+      "uploadedAt": "2026-12-02T07:10:00.000Z",
+      "viewUrl": "https://api.cloudinary.com/v1_1/...",
+      "viewUrlExpiresAt": "2026-12-02T07:20:00.000Z"
     },
-    "lastUpdatedAt": "2026-11-29T06:10:00.000Z"
+    "enrollmentCertificate": {
+      "uploaded": false,
+      "uploadedAt": null,
+      "viewUrl": null,
+      "viewUrlExpiresAt": null
+    },
+    "canChange": true
   }
 }
 ```
 
-### Error Responses
-- `400 Bad Request`: invalid `referenceId` format (not `^[A-Z0-9-]{4,30}$`) or invalid query params.
-- `401 Unauthorized`: missing or invalid auth token on `/my-requests*`.
-- `403 Forbidden`: authenticated as `ADMIN` or `STAFF` (not `USER` or `ADVOCATE`).
-- `404 Not Found`: `{ "success": false, "message": "Request not found." }` (missing or belongs to another owner).
-- `429 Too Many Requests`: exceeds 60 requests/min per user.
+### `POST /api/advocate/profile/submit-for-approval` (missing documents)
+**Response (`400 Bad Request`):**
+```json
+{
+  "success": false,
+  "message": "Please complete your Advocate profile before submitting it for approval",
+  "missingFields": ["barCouncilIdCard", "enrollmentCertificate"]
+}
+```
+
+### `POST /api/advocate/profile/documents` (when already `APPROVED`)
+**Response (`409 Conflict`):**
+```json
+{
+  "success": false,
+  "message": "Documents can't be changed after your profile is approved."
+}
+```
 
 ---
 
-## 7. Risks & Mitigations
+## 6. Risks & Mitigations
 
-1. **`requireRole('USER', 'ADVOCATE')` allows `ADMIN` by default:** `src/middleware/auth.middleware.js:90` bypasses role checks for `ADMIN`. Mitigation: add an explicit check after `requireRole('USER', 'ADVOCATE')` in `help.routes.js` so `ADMIN` and `STAFF` both receive `403`.
-2. **`emailVerified` not on `req.user`:** `getCurrentUserProfile` omits `emailVerified`. Mitigation: `help.service.js` checks `req.user.emailVerified` if provided, and otherwise queries `prisma.user` / `prisma.advocate` for `emailVerified` before allowing email-based matching or lazy linking.
-3. **Production Neon DB:** Never run integration tests or seed/test writes against the shared Neon DB. Unit tests will stub `prisma` methods cleanly. Migration will only run after `migrate diff` SQL is shown and explicitly approved.
-4. **Old requests without `inProgressAt`/`resolvedAt`:** Handled by deriving `reached` from current `status` while keeping `at: null` when the timestamp is absent.
+1. **`...safeAdvocate` spread leaks:** Both `getProfile` and `formatAdvocateReviewData` spread `...safeAdvocate`. Mitigation: explicitly destructure all 6 document columns out before spreading, and assert in unit tests that none of them appear in responses.
+2. **Legacy `APPROVED` advocates without documents:** `submitForApproval` only checks documents for non-`APPROVED` advocates; `checkIsProfileComplete` is unchanged. Existing `APPROVED` advocates are unaffected.
+3. **Production DB & real Cloudinary uploads:** Unit tests stub both Prisma and Cloudinary; no DB writes or real uploads occur during testing.

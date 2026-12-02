@@ -2,6 +2,7 @@ import prisma from '../lib/prisma.js';
 import { createOtp, verifyOtp } from './otp.service.js';
 import { sendOtpSms } from './sms.service.js';
 import { deleteImageFolder } from './imageStorage.service.js';
+import { deletePrivateImageFromCloudinary } from './cloudinary.service.js';
 
 /**
  * Request OTP for Advocate account deletion
@@ -187,6 +188,20 @@ export const finalizeAdvocateDeletion = async (advocateId) => {
         } catch (err) {
           console.error(`Failed to delete draft office photo ${draftOfficePhoto}:`, err.message);
         }
+      }
+    }
+    if (advocate.barCouncilIdCardPublicId) {
+      try {
+        await deletePrivateImageFromCloudinary(advocate.barCouncilIdCardPublicId);
+      } catch (err) {
+        console.error('Failed to delete Bar Council ID card document:', err.message);
+      }
+    }
+    if (advocate.enrollmentCertificatePublicId) {
+      try {
+        await deletePrivateImageFromCloudinary(advocate.enrollmentCertificatePublicId);
+      } catch (err) {
+        console.error('Failed to delete Enrollment certificate document:', err.message);
       }
     }
 

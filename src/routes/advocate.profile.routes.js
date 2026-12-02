@@ -22,6 +22,15 @@ router.patch(
   advocateProfileController.updateProfile
 );
 router.post('/photo', generalLimiter, upload.single('profilePhoto'), advocateProfileController.uploadProfilePhoto);
+router.post(
+  '/documents',
+  generalLimiter,
+  upload.fields([
+    { name: 'barCouncilIdCard', maxCount: 1 },
+    { name: 'enrollmentCertificate', maxCount: 1 }
+  ]),
+  advocateProfileController.uploadDocuments
+);
 router.post('/submit-for-approval', generalLimiter, advocateProfileController.submitForApproval);
 router.post('/changes/withdraw', generalLimiter, advocateProfileController.withdrawProfileChanges);
 router.delete('/changes', generalLimiter, advocateProfileController.discardProfileChanges);

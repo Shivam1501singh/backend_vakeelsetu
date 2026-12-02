@@ -225,8 +225,14 @@ model Advocate {
   phone                    String   @unique
   phoneVerified            Boolean  @default(false)
   gender                   String?
-  barCouncilId             String   @unique
-  aadhaarNumber            String?
+  barCouncilId                    String   @unique
+  barCouncilIdCardPublicId        String?
+  barCouncilIdCardFormat          String?
+  barCouncilIdCardUploadedAt      DateTime?
+  enrollmentCertificatePublicId   String?
+  enrollmentCertificateFormat     String?
+  enrollmentCertificateUploadedAt DateTime?
+  aadhaarNumber                   String?
   email                    String   @unique
   emailVerified            Boolean  @default(false)
   passwordHash             String

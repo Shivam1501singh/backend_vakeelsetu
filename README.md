@@ -13348,6 +13348,156 @@ When an advocate fetches their own profile via `GET /api/advocate/profile`, the 
 
 ---
 
+#### 4.7 Advocate Documents (Bar Council ID card + Enrollment certificate)
+
+Advocates must upload photos of both their **Bar Council ID card** and **Enrollment certificate** before submitting their profile for initial approval or resubmitting after rejection.
+
+##### Rules
+- **Images Only:** `JPEG`, `JPG`, `PNG`, or `WEBP` (`<= 5 MB` each). PDFs are rejected (`400`).
+- **Private Storage:** Uploaded to Cloudinary as `type: "private"` under `advocates/documents/{advocateId}/`. Only `publicId`, `format`, and `uploadedAt` are stored in the database; permanent public URLs are never stored or returned.
+- **Signed Viewing (10-Minute Expiry):** View URLs are generated per request using Cloudinary signed private download URLs (`expires_at = now + 10 min`). Call `GET /api/advocate/profile` (or admin detail) again to refresh an expired URL.
+- **Editable Only Before Approval:** Advocates can upload or replace documents while `approvalStatus !== 'APPROVED'` (draft, `PENDING`, or `REJECTED`). Once `APPROVED`, uploads return `409` (`canChange: false`), while viewing remains available. Documents are **not** part of the post-approval profile-change workflow.
+- **Already-Approved Advocates:** Existing `APPROVED` advocates are unaffected and can still view any documents on record.
+- **Never Public:** Public advocate list/detail, booking, and all other non-admin/non-owner APIs never include document fields.
+
+##### Upload Endpoint (`POST /api/advocate/profile/documents`)
+- **Authentication:** `Bearer {{advocate_token}}` (Advocate only)
+- **Rate Limit:** `generalLimiter`
+- **Body (`multipart/form-data`):**
+  - `barCouncilIdCard` (Type: `File`, optional if `enrollmentCertificate` is provided)
+  - `enrollmentCertificate` (Type: `File`, optional if `barCouncilIdCard` is provided)
+  - At least one file is required (`400` `"Please upload at least one document."`).
+- **Response (`200 OK`):**
+```json
+{
+  "success": true,
+  "message": "Documents uploaded.",
+  "documents": {
+    "barCouncilIdCard": {
+      "uploaded": true,
+      "uploadedAt": "2026-12-02T07:10:00.000Z",
+      "viewUrl": "https://api.cloudinary.com/v1_1/...",
+      "viewUrlExpiresAt": "2026-12-02T07:20:00.000Z"
+    },
+    "enrollmentCertificate": {
+      "uploaded": false,
+      "uploadedAt": null,
+      "viewUrl": null,
+      "viewUrlExpiresAt": null
+    },
+    "canChange": true
+  }
+}
+```
+
+##### Submit Requirement (`POST /api/advocate/profile/submit-for-approval`)
+- Both `barCouncilIdCard` and `enrollmentCertificate` are required for initial submission and resubmission after rejection.
+- If either (or any required profile field) is missing, returns `400`:
+```json
+{
+  "success": false,
+  "message": "Please complete your Advocate profile before submitting it for approval",
+  "missingFields": ["barCouncilIdCard", "enrollmentCertificate"]
+}
+```
+
+##### Viewing & Admin Fields
+- **`GET /api/advocate/profile`**: Includes `documents` (with 10-minute signed `viewUrl`s and `canChange`).
+- **Admin Detail (`GET /api/admin/advocates/:advocateId`)**: Includes `documents` (with 10-minute signed `viewUrl`s).
+- **Admin Lists (`GET /api/admin/advocates/pending`, `GET /api/admin/advocates/rejected`)**: Include only `documentsUploaded: { barCouncilIdCard: boolean, enrollmentCertificate: boolean }` (no URLs).
+
+##### Error Responses
+- `400 Bad Request`: invalid file type (e.g., PDF), file > 5 MB, no file uploaded, or missing documents on submit (`missingFields`).
+- `401 Unauthorized`: missing or invalid auth token.
+- `403 Forbidden`: non-advocate token on advocate endpoints, or missing `advocates:view` permission on admin endpoints.
+- `409 Conflict`: attempting to upload/replace documents after profile `approvalStatus === 'APPROVED'`.
+
+##### Postman Flow
+1. As a new/unapproved advocate, upload both files via `POST {{BASE_URL}}/api/advocate/profile/documents` (`form-data`, keys `barCouncilIdCard` and `enrollmentCertificate`, type `File`).
+2. Call `GET {{BASE_URL}}/api/advocate/profile` → verify `documents` has `uploaded: true`, `viewUrl`, and `viewUrlExpiresAt` (~10 min ahead). Open `viewUrl` in a browser.
+3. On a fresh advocate without documents, call `POST {{BASE_URL}}/api/advocate/profile/submit-for-approval` → `400` with `missingFields` containing `"barCouncilIdCard"` and `"enrollmentCertificate"`.
+4. Upload both documents and call `POST {{BASE_URL}}/api/advocate/profile/submit-for-approval` → `200 OK`.
+5. As Admin, call `GET {{BASE_URL}}/api/admin/advocates/pending` → `documentsUploaded` booleans only; call `GET {{BASE_URL}}/api/admin/advocates/:advocateId` → `documents` with signed URLs.
+6. Approve the advocate, then call `POST {{BASE_URL}}/api/advocate/profile/documents` → `409 Conflict`; `GET /api/advocate/profile` still returns `documents` with `canChange: false`.
+7. Call `GET {{BASE_URL}}/api/advocates/:advocateId` (public profile) → no document fields present.
+
+---
+
+#### 4.7 Advocate Documents (Bar Council ID card + Enrollment certificate)
+
+Advocates must upload photos of both their **Bar Council ID card** and **Enrollment certificate** before submitting their profile for initial approval or resubmitting after rejection.
+
+##### Rules
+- **Images Only:** `JPEG`, `JPG`, `PNG`, or `WEBP` (`<= 5 MB` each). PDFs are rejected (`400`).
+- **Private Storage:** Uploaded to Cloudinary as `type: "private"` under `advocates/documents/{advocateId}/`. Only `publicId`, `format`, and `uploadedAt` are stored in the database; permanent public URLs are never stored or returned.
+- **Signed Viewing (10-Minute Expiry):** View URLs are generated per request using Cloudinary signed private download URLs (`expires_at = now + 10 min`). Call `GET /api/advocate/profile` (or admin detail) again to refresh an expired URL.
+- **Editable Only Before Approval:** Advocates can upload or replace documents while `approvalStatus !== 'APPROVED'` (draft, `PENDING`, or `REJECTED`). Once `APPROVED`, uploads return `409` (`canChange: false`), while viewing remains available. Documents are **not** part of the post-approval profile-change workflow.
+- **Already-Approved Advocates:** Existing `APPROVED` advocates are unaffected and can still view any documents on record.
+- **Never Public:** Public advocate list/detail, booking, and all other non-admin/non-owner APIs never include document fields.
+
+##### Upload Endpoint (`POST /api/advocate/profile/documents`)
+- **Authentication:** `Bearer {{advocate_token}}` (Advocate only)
+- **Rate Limit:** `generalLimiter`
+- **Body (`multipart/form-data`):**
+  - `barCouncilIdCard` (Type: `File`, optional if `enrollmentCertificate` is provided)
+  - `enrollmentCertificate` (Type: `File`, optional if `barCouncilIdCard` is provided)
+  - At least one file is required (`400` `"Please upload at least one document."`).
+- **Response (`200 OK`):**
+```json
+{
+  "success": true,
+  "message": "Documents uploaded.",
+  "documents": {
+    "barCouncilIdCard": {
+      "uploaded": true,
+      "uploadedAt": "2026-12-02T07:10:00.000Z",
+      "viewUrl": "https://api.cloudinary.com/v1_1/...",
+      "viewUrlExpiresAt": "2026-12-02T07:20:00.000Z"
+    },
+    "enrollmentCertificate": {
+      "uploaded": false,
+      "uploadedAt": null,
+      "viewUrl": null,
+      "viewUrlExpiresAt": null
+    },
+    "canChange": true
+  }
+}
+```
+
+##### Submit Requirement (`POST /api/advocate/profile/submit-for-approval`)
+- Both `barCouncilIdCard` and `enrollmentCertificate` are required for initial submission and resubmission after rejection.
+- If either (or any required profile field) is missing, returns `400`:
+```json
+{
+  "success": false,
+  "message": "Please complete your Advocate profile before submitting it for approval",
+  "missingFields": ["barCouncilIdCard", "enrollmentCertificate"]
+}
+```
+
+##### Viewing & Admin Fields
+- **`GET /api/advocate/profile`**: Includes `documents` (with 10-minute signed `viewUrl`s and `canChange`).
+- **Admin Detail (`GET /api/admin/advocates/:advocateId`)**: Includes `documents` (with 10-minute signed `viewUrl`s).
+- **Admin Lists (`GET /api/admin/advocates/pending`, `GET /api/admin/advocates/rejected`)**: Include only `documentsUploaded: { barCouncilIdCard: boolean, enrollmentCertificate: boolean }` (no URLs).
+
+##### Error Responses
+- `400 Bad Request`: invalid file type (e.g., PDF), file > 5 MB, no file uploaded, or missing documents on submit (`missingFields`).
+- `401 Unauthorized`: missing or invalid auth token.
+- `403 Forbidden`: non-advocate token on advocate endpoints, or missing `advocates:view` permission on admin endpoints.
+- `409 Conflict`: attempting to upload/replace documents after profile `approvalStatus === 'APPROVED'`.
+
+##### Postman Flow
+1. As a new/unapproved advocate, upload both files via `POST {{BASE_URL}}/api/advocate/profile/documents` (`form-data`, keys `barCouncilIdCard` and `enrollmentCertificate`, type `File`).
+2. Call `GET {{BASE_URL}}/api/advocate/profile` → verify `documents` has `uploaded: true`, `viewUrl`, and `viewUrlExpiresAt` (~10 min ahead). Open `viewUrl` in a browser.
+3. On a fresh advocate without documents, call `POST {{BASE_URL}}/api/advocate/profile/submit-for-approval` → `400` with `missingFields` containing `"barCouncilIdCard"` and `"enrollmentCertificate"`.
+4. Upload both documents and call `POST {{BASE_URL}}/api/advocate/profile/submit-for-approval` → `200 OK`.
+5. As Admin, call `GET {{BASE_URL}}/api/admin/advocates/pending` → `documentsUploaded` booleans only; call `GET {{BASE_URL}}/api/admin/advocates/:advocateId` → `documents` with signed URLs.
+6. Approve the advocate, then call `POST {{BASE_URL}}/api/advocate/profile/documents` → `409 Conflict`; `GET /api/advocate/profile` still returns `documents` with `canChange: false`.
+7. Call `GET {{BASE_URL}}/api/advocates/:advocateId` (public profile) → no document fields present.
+
+---
+
 ### 5. Admin Endpoints Guide
 
 #### 5.1 List Profile Change Requests (`GET /api/admin/advocates/profile-changes`)

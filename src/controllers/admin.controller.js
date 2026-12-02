@@ -26,6 +26,7 @@ import { getCurrentUserProfile } from '../services/auth.service.js';
 import { checkUserPermission } from '../services/rbac.service.js';
 import { deleteImageFolder } from '../services/imageStorage.service.js';
 import { formatPricingSummary } from '../services/advocateBooking/pricing.js';
+import { formatAdvocateDocuments } from './advocate.profile.controller.js';
 
 /**
  * Admin / Staff Unified Login
@@ -782,6 +783,10 @@ export const listPendingAdvocates = async (req, res, next) => {
       accountStatus: adv.status,
       submittedForApprovalAt: adv.submittedForApprovalAt,
       createdAt: adv.createdAt,
+      documentsUploaded: {
+        barCouncilIdCard: Boolean(adv.barCouncilIdCardPublicId),
+        enrollmentCertificate: Boolean(adv.enrollmentCertificatePublicId)
+      },
       test: formatAdvocateTestSummary(adv)
     }));
 
@@ -900,6 +905,12 @@ export const formatAdvocateReviewData = (advocate) => {
     officePhotoPublicId,
     pendingOfficeChange,
     pendingProfileChange,
+    barCouncilIdCardPublicId,
+    barCouncilIdCardFormat,
+    barCouncilIdCardUploadedAt,
+    enrollmentCertificatePublicId,
+    enrollmentCertificateFormat,
+    enrollmentCertificateUploadedAt,
     ...safeAdvocate
   } = advocate;
 
@@ -921,6 +932,7 @@ export const formatAdvocateReviewData = (advocate) => {
 
   const pricing = formatPricingSummary(advocate);
   const test = formatAdvocateTestSummary(advocate);
+  const documents = formatAdvocateDocuments(advocate);
 
   return {
     ...safeAdvocate,
@@ -929,6 +941,7 @@ export const formatAdvocateReviewData = (advocate) => {
     offlineVisitingFee: advocate.offlineVisitingFee !== null ? Number(advocate.offlineVisitingFee) : null,
     officeVisitDurationMinutes: advocate.officeVisitDurationMinutes !== null ? advocate.officeVisitDurationMinutes : null,
     pricing,
+    documents,
     name: advocate.fullName,
     barId: advocate.barCouncilId,
     profileImage: advocate.profilePhotoUrl,
@@ -1035,6 +1048,10 @@ export const listRejectedAdvocates = async (req, res, next) => {
       accountStatus: adv.status,
       callAvailability: adv.callAvailability ?? false,
       createdAt: adv.createdAt,
+      documentsUploaded: {
+        barCouncilIdCard: Boolean(adv.barCouncilIdCardPublicId),
+        enrollmentCertificate: Boolean(adv.enrollmentCertificatePublicId)
+      },
       test: formatAdvocateTestSummary(adv)
     }));
 
