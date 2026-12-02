@@ -16,8 +16,14 @@ import {
   adminRejectWithdrawalSchema,
   adminWithdrawalListQuerySchema,
   createTestQuestionSchema,
-  updateTestQuestionSchema
+  updateTestQuestionSchema,
+  adminCouponQuerySchema,
+  createCouponSchema,
+  updateCouponSchema,
+  toggleCouponStatusSchema,
+  adminCouponRedemptionsQuerySchema
 } from '../validators/admin.validator.js';
+import * as couponService from '../services/coupon.service.js';
 import { getTestConfig } from '../services/advocateTest.service.js';
 import * as advocateEarningsService from '../services/advocateEarnings.service.js';
 import { APPROVAL_FIELDS, FIELD_LABELS } from './advocate.profile.controller.js';
@@ -2295,6 +2301,115 @@ export const getAdvocateTestAttempts = async (req, res, next) => {
     next(error);
   }
 };
+
+/**
+ * Admin: List consultancy coupons
+ * GET /api/admin/coupons
+ */
+export const adminListCoupons = async (req, res, next) => {
+  try {
+    const query = adminCouponQuerySchema.parse(req.query);
+    const result = await couponService.listAdminCoupons(query);
+    return res.status(200).json({
+      success: true,
+      data: result.coupons,
+      pagination: result.pagination
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Admin: Create a consultancy coupon
+ * POST /api/admin/coupons
+ */
+export const adminCreateCoupon = async (req, res, next) => {
+  try {
+    const validated = createCouponSchema.parse(req.body);
+    const data = await couponService.createAdminCoupon(validated, req.user.id);
+    return res.status(201).json({
+      success: true,
+      message: 'Coupon created successfully.',
+      data
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Admin: Partially update a consultancy coupon
+ * PATCH /api/admin/coupons/:id
+ */
+export const adminUpdateCoupon = async (req, res, next) => {
+  try {
+    const validated = updateCouponSchema.parse(req.body);
+    const data = await couponService.updateAdminCoupon(req.params.id, validated, req.user.id);
+    return res.status(200).json({
+      success: true,
+      message: 'Coupon updated successfully.',
+      data
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Admin: Toggle coupon active/inactive status
+ * PATCH /api/admin/coupons/:id/status
+ */
+export const adminToggleCouponStatus = async (req, res, next) => {
+  try {
+    const validated = toggleCouponStatusSchema.parse(req.body);
+    const data = await couponService.toggleAdminCouponStatus(req.params.id, validated.isActive, req.user.id);
+    return res.status(200).json({
+      success: true,
+      message: `Coupon ${validated.isActive ? 'activated' : 'deactivated'} successfully.`,
+      data
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Admin: Soft delete a consultancy coupon
+ * DELETE /api/admin/coupons/:id
+ */
+export const adminDeleteCoupon = async (req, res, next) => {
+  try {
+    const data = await couponService.softDeleteAdminCoupon(req.params.id, req.user.id);
+    return res.status(200).json({
+      success: true,
+      message: 'Coupon deleted successfully.',
+      data
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Admin: List redemptions for a consultancy coupon
+ * GET /api/admin/coupons/:id/redemptions
+ */
+export const adminListCouponRedemptions = async (req, res, next) => {
+  try {
+    const query = adminCouponRedemptionsQuerySchema.parse(req.query);
+    const result = await couponService.listAdminCouponRedemptions(req.params.id, query);
+    return res.status(200).json({
+      success: true,
+      coupon: result.coupon,
+      data: result.redemptions,
+      pagination: result.pagination
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 
 
 

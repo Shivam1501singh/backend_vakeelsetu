@@ -91,6 +91,9 @@ export const formatPayment = (payment) => {
   return {
     ...payment,
     amountRupees: payment.amount ? payment.amount / 100 : 0,
+    originalAmount: payment.originalAmountPaise != null ? payment.originalAmountPaise / 100 : null,
+    discount: payment.discountPaise != null ? payment.discountPaise / 100 : 0,
+    couponCode: payment.couponCode || null,
     razorpayPaymentId: capturedAttempt?.razorpayPaymentId || payment.attempts?.[0]?.razorpayPaymentId || null
   };
 };
@@ -352,6 +355,35 @@ export const syncPaymentFromRazorpay = async ({ paymentId, razorpayOrderId }) =>
                 failureReason: null
               }
             });
+
+            if (currentPayment.couponId) {
+              const existingRedemption = await tx.couponRedemption.findUnique({
+                where: { paymentId: pId }
+              });
+              if (!existingRedemption) {
+                const coupon = await tx.coupon.findUnique({
+                  where: { id: currentPayment.couponId }
+                });
+                if (coupon) {
+                  const usedCount = await tx.couponRedemption.count({
+                    where: { couponId: coupon.id, userId: currentPayment.userId }
+                  });
+                  if (usedCount >= coupon.perUserLimit) {
+                    console.warn(
+                      `[Coupon Race Warning] User ${currentPayment.userId} exceeded perUserLimit (${coupon.perUserLimit}) for coupon ${coupon.code} on payment ${pId}; honouring paid order.`
+                    );
+                  }
+                }
+                await tx.couponRedemption.create({
+                  data: {
+                    couponId: currentPayment.couponId,
+                    userId: currentPayment.userId,
+                    paymentId: pId,
+                    discountPaise: currentPayment.discountPaise || 0
+                  }
+                });
+              }
+            }
           }
         }
 

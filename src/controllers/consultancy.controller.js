@@ -1,10 +1,13 @@
 import * as consultancyService from '../services/consultancy.service.js';
+import * as couponService from '../services/coupon.service.js';
+import { getConsultancyPrice } from '../config/consultancyPricing.js';
 import { isPaymentsEnabled } from '../config/razorpay.js';
 import {
   createConsultancyRequestSchema,
   adminUpdateConsultancyStatusSchema,
   adminConsultancyQuerySchema,
-  userConsultancyQuerySchema
+  userConsultancyQuerySchema,
+  couponPreviewSchema
 } from '../validators/consultancy.validator.js';
 
 /**
@@ -81,6 +84,62 @@ export const getUserRequestById = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * User: List active consultancy offers available for this user
+ * GET /api/user/consultancy/offers
+ */
+export const getAvailableOffers = async (req, res, next) => {
+  try {
+    const offers = await couponService.listAvailableOffersForUser(req.user.id);
+    return res.status(200).json({
+      success: true,
+      data: offers
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * User: Preview a coupon code for a consultancy package
+ * POST /api/user/consultancy/coupon/preview
+ */
+export const previewCoupon = async (req, res, next) => {
+  try {
+    const validated = couponPreviewSchema.parse(req.body);
+    const originalPaise = getConsultancyPrice(validated.callType, validated.duration) * 100;
+
+    const result = await couponService.validateCouponForUser({
+      code: validated.couponCode,
+      userId: req.user.id,
+      pricePaise: originalPaise
+    });
+
+    if (!result.valid) {
+      return res.status(400).json({
+        success: false,
+        valid: false,
+        code: result.code,
+        message: result.message
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      valid: true,
+      coupon: {
+        code: result.coupon.code,
+        label: result.label
+      },
+      originalAmount: originalPaise / 100,
+      discount: result.discountPaise / 100,
+      finalAmount: result.finalPaise / 100
     });
   } catch (error) {
     next(error);

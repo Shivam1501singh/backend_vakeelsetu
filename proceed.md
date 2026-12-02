@@ -1,194 +1,296 @@
-# Advocate Documents — Implementation Plan (`proceed.md`)
+# Proceed Plan: Consultancy Coupon Codes
 
 **Database Host:** `ep-weathered-hat-b47xszyr-pooler.c-6.us-east-2.aws.neon.tech`
-**Installed Cloudinary SDK:** `cloudinary@2.10.0`
 
-> [!CAUTION]
-> **Production DB & Storage Guardrails:**
-> - Do **not** create test records on the shared Neon database.
-> - Do **not** perform real Cloudinary uploads in tests (stub Cloudinary & Prisma).
-> - Migration SQL will be generated via `prisma migrate diff` and shown for explicit `"OK"` before running `npx prisma migrate deploy`.
+> [!IMPORTANT]
+> **Production DB Safety:** No test records will be created on the shared Neon database. All unit tests will stub Prisma and Razorpay. Migration will only run after explicit "OK" on the SQL below (post `pg_dump` backup).
 
 ---
 
 ## 1. Codebase Findings (`file:line`)
 
-### Complete Profile Flow (`src/controllers/advocate.profile.controller.js`, `src/routes/advocate.profile.routes.js`)
-- **`GET /api/advocate/profile`** (`advocate.profile.routes.js:13`) → `getProfile` (`advocate.profile.controller.js:178-235`):
-  - Destructures `passwordHash`, `aadhaarNumber`, `officePhotoPublicId`, `pendingOfficeChange`, `pendingProfileChange` out of `advocate` and spreads `...safeAdvocate`.
-  - **Important:** Because it spreads `...safeAdvocate`, all 6 new document columns (`*PublicId`, `*Format`, `*UploadedAt`) must also be destructured out and replaced by the formatted `documents` object.
-- **`PATCH /api/advocate/profile`** (`advocate.profile.routes.js:15-23`) → `updateProfile` (`advocate.profile.controller.js:582-888`): accepts JSON or `multipart/form-data` (`profilePhoto`, `officePhoto`).
-- **`POST /api/advocate/profile/photo`** (`advocate.profile.routes.js:24`) → `uploadProfilePhoto` (`advocate.profile.controller.js:894-1030`): validates via `validateUploadedPhoto(req.file)`.
-- **`POST /api/advocate/profile/submit-for-approval`** (`advocate.profile.routes.js:25`) → `submitForApproval` (`advocate.profile.controller.js:259-342`):
-  - Checks `checkIsProfileComplete(advocate)` (`:240-253`). If incomplete, returns `400` `{ success: false, message: 'Please complete your Advocate profile before submitting it for approval' }`.
-  - Existing `missingFields` convention in codebase (`src/services/auth.service.js:476`, `src/controllers/advocate.auth.controller.js:222-226`) returns `{ success: false, message, missingFields: [...] }`.
-- **`validateUploadedPhoto(file)`** (`advocate.profile.controller.js:60-73`):
-  - Allowed MIME types: `image/jpeg`, `image/jpg`, `image/png`, `image/webp`.
-  - Max size: `5 * 1024 * 1024` (5 MB).
+1. **Consultancy Package Pricing & Amount Computation**
+   - `src/config/consultancyPricing.js:13-22`: `CONSULTANCY_PACKAGES` defines prices in INR: `CALL` (`15` → ₹199, `30` → ₹499) and `VIDEO_CALL` (`15` → ₹499, `30` → ₹899).
+   - `src/config/consultancyPricing.js:32-48`: `getConsultancyPrice(callType, duration)` validates and returns the INR price.
+   - `src/controllers/payment.controller.js:44`: Checkout computes `amountInPaise = getConsultancyPrice(validated.callType, validated.duration) * 100`.
 
-### Cloudinary Service & SDK Proof (`src/services/cloudinary.service.js`, `cloudinary@2.10.0`)
-- `uploadBufferToCloudinary` (`cloudinary.service.js:16-43`) uses `cloudinary.uploader.upload_stream({ folder, resource_type: 'image' }, ...)`.
-- `deleteFromCloudinary` (`cloudinary.service.js:50-57`) calls `cloudinary.uploader.destroy(publicId)`.
-- **Private upload & 10-minute expiring signed URL proof from `cloudinary@2.10.0`:**
-  - `node_modules/cloudinary/lib/utils/index.js:1212-1222`:
-    ```js
-    function private_download_url(public_id, format, options = {}) {
-      let params = exports.sign_request({
-        timestamp: options.timestamp || exports.timestamp(),
-        public_id: public_id,
-        format: format,
-        type: options.type,
-        attachment: options.attachment,
-        expires_at: options.expires_at
-      }, options);
-      return exports.api_url("download", options) + "?" + querystring.stringify(params);
-    }
-    ```
-  - `node_modules/cloudinary/types/index.d.ts:971-976`:
-    `private_download_url(publicID: string, format: string, options: Partial<{ resource_type: ResourceType; type: DeliveryType; expires_at: number; attachment: boolean; }>)`
-  - **Upload:** `cloudinary.uploader.upload_stream({ folder: \`advocates/documents/\${advocateId}\`, resource_type: 'image', type: 'private' }, ...)` returns `public_id` and `format`.
-  - **View URL (10-min expiry):** `cloudinary.utils.private_download_url(publicId, format, { resource_type: 'image', type: 'private', expires_at: Math.floor(Date.now() / 1000) + 600 })`.
-  - **Delete:** `cloudinary.uploader.destroy(publicId, { resource_type: 'image', type: 'private' })`.
-  - **Open Question Answer:** Installed `cloudinary@2.10.0` natively supports `type: 'private'` uploads and `cloudinary.utils.private_download_url` with `expires_at` (no fallback proxy needed).
+2. **`POST /api/user/consultancy/checkout`**
+   - Route: `src/routes/payment.routes.js:15-21` (`requireAuth`, `requireRole('USER')`, `generalLimiter`) mounted at `/api/user/consultancy/checkout` (`src/server.js:148`).
+   - Body validation: `src/controllers/payment.controller.js:43` uses `createConsultancyRequestSchema` (`src/validators/consultancy.validator.js:4-16`: `{ callType, duration, phoneNumber, email }` with `.strict()`).
+   - Order reuse on retry: `src/controllers/payment.controller.js:48-115` queries `prisma.payment.findFirst` for `{ userId, callType, duration, status: { in: ['CREATED', 'PROCESSING', 'FAILED'] }, expiresAt: { gt: now } }`, calls `syncPaymentFromRazorpay`, and:
+     - `PAID` (`:63-71`) → returns 200 `ALREADY_PAID`
+     - `PROCESSING` (`:73-80`) → returns 409 `PAYMENT_PROCESSING`
+     - `CREATED` or `FAILED` (`:82-114`) → updates `phoneNumber`/`email` and returns 200 reusing `razorpayOrderId`.
 
-### Admin Advocate Review Endpoints (`src/routes/admin.routes.js`, `src/controllers/admin.controller.js`)
-- `GET /api/admin/advocates` (`admin.routes.js:29`, perm `advocates:view`) → `listAdvocates` (`admin.controller.js:669-727`)
-- `GET /api/admin/advocates/pending` (`admin.routes.js:26`, perm `advocates:view`) → `listPendingAdvocates` (`admin.controller.js:733-795`)
-- `GET /api/admin/advocates/rejected` (`admin.routes.js:27`, perm `advocates:view`) → `listRejectedAdvocates` (`admin.controller.js:962-1054`)
-- `GET /api/admin/advocates/:advocateId` (`admin.routes.js:30`, perm `advocates:view`) → `getAdvocateReviewProfile` (`admin.controller.js:1060-1097`) via `formatAdvocateReviewData` (`admin.controller.js:894-956`)
-- `PATCH /api/admin/advocates/:advocateId/approve` (`admin.routes.js:35`, perm `advocates:approve`)
-- `PATCH /api/admin/advocates/:advocateId/reject` (`admin.routes.js:36`, perm `advocates:reject`)
+3. **`Payment` Model**
+   - `prisma/schema.prisma:778-814`: `amount Int` (paise), `currency String @default("INR")`, `purpose PaymentPurpose @default(CONSULTANCY)`, `callType ConsultancyCallType?`, `duration Int?`, `phoneNumber String`, `email String`, `status PaymentStatus @default(CREATED)`, `razorpayOrderId String @unique`, `consultancyRequestId String? @unique`, `advocateBookingId String? @unique`.
 
-### Public Profile/List & Account Deletion
-- **Public list/detail** (`src/services/advocate.service.js:132-702`): `listAdvocates` uses explicit `select: selectFields`; `getAdvocateDetailsPublic` returns an explicit object literal. Neither exposes raw columns.
-- **Deletion cleanup** (`src/services/advocateDeletion.service.js:152-192`): `finalizeAdvocateDeletion` wraps each `deleteImageFolder(...)` in `try/catch` inside the transaction without failing deletion on cleanup errors.
+4. **`syncPaymentFromRazorpay` (Consultancy PAID & `ConsultancyRequest` creation)**
+   - `src/services/payment.service.js:114-543`: Fetches Razorpay attempts, upserts `PaymentAttempt`, locks `Payment` row (`SELECT ... FOR UPDATE` at `:204-208`).
+   - Consultancy PAID branch (`:325-355`): Creates `ConsultancyRequest` via `createConsultancyWithUniqueBookingId` with `price: Number(currentPayment.amount) / 100`, computes `refundEligibleAt`, and updates `Payment` to `PAID` with `consultancyRequestId`.
+   - Duplicate captured attempts (`:360-383`): Auto-refunds `capturedAttempts.slice(1)` and marks attempt `DUPLICATE_REFUNDED`.
+   - Email trigger (`:522-540`): Calls `sendConsultancyConfirmationEmail(freshPayment.consultancyRequestId)`.
+
+5. **Consultancy Refund Path**
+   - `src/controllers/payment.controller.js:572-731`: `adminRefundPayment` checks eligibility (`COMPLETED` blocked, 7-working-day SLA unless Main Admin `force: true`) and refunds `amount: payment.amount` (`:678`) via `rzpClient.payments.refund(...)`. It already refunds the actual charged amount.
+
+6. **Response Builders (My Bookings / My Payments / Admin Payments)**
+   - My Bookings: `src/services/myBookings.service.js:6-94` (`formatConsultancyBooking`) and `:99-147` (`formatProcessingPaymentBooking`) — `payment.amount` is in rupees (`payment.amount / 100`).
+   - My Payments: `src/controllers/payment.controller.js:295-341` (`getUserPayments`) uses `formatPayment` (`src/services/payment.service.js:85-96`), which spreads `...payment` (`amount` in paise) and adds `amountRupees`.
+   - Admin Payments: `src/controllers/payment.controller.js:347-502` (`adminListPayments`) and `:508-566` (`adminGetPaymentById`) both use `formatPayment`.
+
+7. **Consultancy Confirmation Email**
+   - Data loader: `src/services/email.service.js:348-427` (`sendConsultancyConfirmationEmail`) loads `consultancy` with `payment` and `user`.
+   - Template: `src/templates/bookingEmail.template.js:348-452` (`consultancyBookedUserTemplate`) builds `detailRows` (`:388-394`) and `textLines` (`:432-447`) ending with `Amount paid`.
+
+8. **RBAC Seed & `requirePermission`**
+   - Seed: `prisma/seedRbac.js:3-87` (`DEFAULT_PERMISSIONS`).
+   - Middleware: `src/middleware/auth.middleware.js:121-155` (`requirePermission`) grants immediate access if `ADMIN` (`:135`), otherwise checks `checkUserPermission(req.user.id, permissions, req.user.type)`.
 
 ---
 
-## 2. Design Overview
+## 2. Adapted Design
 
-### Task 1 — Schema (`prisma/schema.prisma`)
-Add 6 nullable columns to `model Advocate`:
-```prisma
-  barCouncilIdCardPublicId        String?
-  barCouncilIdCardFormat          String?
-  barCouncilIdCardUploadedAt      DateTime?
-  enrollmentCertificatePublicId   String?
-  enrollmentCertificateFormat     String?
-  enrollmentCertificateUploadedAt DateTime?
-```
+### Schema & Relations (`prisma/schema.prisma`)
+- Add `Coupon` model (`id`, `code @unique`, `description?`, `discountType`, `percentOff?`, `flatAmountPaise?`, `maxDiscountPaise?`, `perUserLimit @default(1)`, `isActive @default(true)`, `deletedAt?`, `createdBy?`, `updatedBy?`, `createdAt`, `updatedAt`, `@@index([isActive, deletedAt])`) with relations `redemptions CouponRedemption[]` and `payments Payment[]`.
+- Add `CouponRedemption` model (`id`, `couponId`, `userId`, `paymentId @unique`, `discountPaise`, `createdAt`, `@@index([couponId, userId])`) with relations to `Coupon`, `User`, and `Payment`.
+- Add nullable fields on `Payment`: `originalAmountPaise Int?`, `discountPaise Int?`, `couponId String?`, `couponCode String?`, plus `coupon Coupon?`, `couponRedemption CouponRedemption?`, and `@@index([couponId])`.
+- Add `couponRedemptions CouponRedemption[]` on `User`.
 
-### Task 2 — Upload Endpoint (`POST /api/advocate/profile/documents`)
-- Route in `src/routes/advocate.profile.routes.js`:
-  `router.post('/documents', generalLimiter, upload.fields([{ name: 'barCouncilIdCard', maxCount: 1 }, { name: 'enrollmentCertificate', maxCount: 1 }]), advocateProfileController.uploadDocuments);`
-- Controller `uploadDocuments`:
-  1. Require `req.user?.type === 'advocate'` (else `403`).
-  2. Require at least one of `barCouncilIdCard` or `enrollmentCertificate` in `req.files` (else `400` `"Please upload at least one document."`).
-  3. Fetch advocate; if not found → `404`.
-  4. If `advocate.approvalStatus === 'APPROVED'` → `409` `"Documents can't be changed after your profile is approved."`.
-  5. Validate each provided file with `validateUploadedPhoto(file)`; on failure return `400` with field-specific message (e.g. `Bar Council ID card: ...` / `Enrollment certificate: ...`).
-  6. Upload each provided file via `uploadPrivateImageToCloudinary(file.buffer, advocate.id)` into `advocates/documents/${advocate.id}`.
-  7. In one `prisma.advocate.update`, save `*PublicId`, `*Format`, `*UploadedAt` for the uploaded field(s).
-  8. **After** DB update succeeds, delete replaced previous private asset(s) via `deletePrivateImageFromCloudinary(oldPublicId)` (best-effort, errors logged without failing request and without logging `publicId` or URLs).
-  9. Return `200` `{ success: true, message: 'Documents uploaded.', documents: formatAdvocateDocuments(updatedAdvocate) }`.
+### `src/services/coupon.service.js` (Only new service file)
+- `normalizeCode(code)`: `String(code || '').trim().toUpperCase()`.
+- `calculateDiscount(coupon, pricePaise)`:
+  - `PERCENT`: `Math.floor((pricePaise * coupon.percentOff) / 100)`, capped by `coupon.maxDiscountPaise` if set.
+  - `FLAT`: `coupon.flatAmountPaise`.
+  - If `pricePaise - discountPaise < 100` (₹1 minimum): `{ applicable: false, discountPaise: 0, finalPaise: pricePaise, reason: 'COUPON_NOT_APPLICABLE' }`.
+  - Otherwise `{ applicable: true, discountPaise, finalPaise: pricePaise - discountPaise, reason: null }`.
+- `validateCouponForUser({ code, userId, pricePaise })`:
+  - Checks: exists & `deletedAt === null` (`COUPON_INVALID`), `isActive === true` (`COUPON_INACTIVE`), `CouponRedemption.count({ where: { couponId, userId } }) < perUserLimit` (`COUPON_LIMIT_REACHED`), and `calculateDiscount` applicable (`COUPON_NOT_APPLICABLE`).
+- `couponLabel(coupon)`: e.g. `"50% off (up to ₹200)"`, `"50% off"`, or `"₹100 off"`.
+- `listAvailableOffersForUser(userId)`: fetches active non-deleted coupons, counts user's redemptions, filters to `remainingUses > 0` AND applicable to at least one package in `CONSULTANCY_PACKAGES` (`[19900, 49900, 89900]`).
+- Admin CRUD helpers: `listAdminCoupons`, `createAdminCoupon`, `updateAdminCoupon` (blocks `code` change with 409 if `redemptions` count > 0), `toggleAdminCouponStatus`, `softDeleteAdminCoupon`, `listAdminCouponRedemptions`.
 
-### Task 3 — Submit for Approval (`submitForApproval`)
-- Keep `checkIsProfileComplete(advocate)` untouched.
-- In `submitForApproval` (for non-APPROVED advocates):
-  - Compute `missingFields` across profile completeness fields + `barCouncilIdCard` (`!advocate.barCouncilIdCardPublicId`) + `enrollmentCertificate` (`!advocate.enrollmentCertificatePublicId`).
-  - If `missingFields.length > 0`, return `400` `{ success: false, message: 'Please complete your Advocate profile before submitting it for approval', missingFields }`.
+### User Endpoints
+1. `GET /api/user/consultancy/offers` (`consultancy.routes.js` → `consultancy.controller.js`)
+2. `POST /api/user/consultancy/coupon/preview` (`consultancy.routes.js` → `consultancy.controller.js`, with `couponPreviewLimiter`: 20 req/min keyed by `req.user?.id || req.ip`)
+3. `POST /api/user/consultancy/checkout` (`payment.controller.js`):
+   - Accepts optional `couponCode` (extended on `createConsultancyRequestSchema`).
+   - Checks `existingActivePayment` for `PAID` (200 `ALREADY_PAID`) and `PROCESSING` (409 `PAYMENT_PROCESSING`).
+   - Computes `originalAmountPaise` from `getConsultancyPrice` (ignores any client amounts).
+   - If `couponCode` provided, validates via `validateCouponForUser` (returns 400 `{ success: false, valid: false, code, message }` on failure).
+   - Reuse check: if `existingActivePayment` is `CREATED` or `FAILED` AND `(synced.couponCode || null) === (appliedCouponCode || null)` AND `synced.amount === finalPaise`, reuse order and update contact fields.
+   - Otherwise, if `synced?.status === 'CREATED'` and `synced.attempts?.length === 0`, mark old `Payment` as `EXPIRED`, then create a new Razorpay order with `amount: finalPaise` and store `originalAmountPaise`, `discountPaise`, `couponId`, `couponCode` on `Payment`.
+   - Response `checkout` adds `originalAmount`, `discount`, `couponCode` (rupees, `null`/`0` when no coupon).
 
-### Task 4 — Viewing (`formatAdvocateDocuments`)
-- Shared helper `formatAdvocateDocuments(advocate)` (exported from `advocate.profile.controller.js` and reused in `admin.controller.js`):
-  - For each document (`barCouncilIdCard`, `enrollmentCertificate`):
-    - If `publicId` & `format` exist: generate 10-min signed URL (`expires_at = Math.floor(Date.now() / 1000) + 600`, `viewUrlExpiresAt = new Date(expiresAt * 1000).toISOString()`).
-    - Else: `{ uploaded: false, uploadedAt: null, viewUrl: null, viewUrlExpiresAt: null }`.
-  - `canChange: advocate.approvalStatus !== 'APPROVED'`.
-- **Where used:**
-  - `GET /api/advocate/profile` (and `updateProfile` / `uploadProfilePhoto` safe responses): strip raw 6 document columns, include `documents: formatAdvocateDocuments(advocate)`.
-  - `GET /api/admin/advocates/:advocateId` (`formatAdvocateReviewData`): strip raw 6 document columns, include `documents: formatAdvocateDocuments(advocate)`.
-  - `GET /api/admin/advocates/pending` & `GET /api/admin/advocates/rejected`: include `documentsUploaded: { barCouncilIdCard: Boolean(adv.barCouncilIdCardPublicId), enrollmentCertificate: Boolean(adv.enrollmentCertificatePublicId) }` (no URLs).
-  - Public profile/list & booking endpoints: untouched, never include any document fields.
-- Never log `publicId`s or signed URLs.
+### Redemption on PAID & Refunds
+- In `syncPaymentFromRazorpay` (`src/services/payment.service.js`), inside the `CONSULTANCY` PAID transaction:
+  - If `currentPayment.couponId` is set, count existing `CouponRedemption` for `(couponId, userId)`; if `>= perUserLimit`, log `console.warn` and still honour the payment.
+  - Create `CouponRedemption` (catching `P2002` on `paymentId` for idempotency across verify/webhook/cron).
+- Duplicate attempts (`DUPLICATE_REFUNDED`) do not create redemptions.
+- Refunds (`adminRefundPayment`) refund `payment.amount` (already the discounted amount) and do not delete `CouponRedemption`.
 
-### Task 5 — Deletion Cleanup (`src/services/advocateDeletion.service.js`)
-- In `finalizeAdvocateDeletion`, after `tx.advocate.delete`, delete `advocate.barCouncilIdCardPublicId` and `advocate.enrollmentCertificatePublicId` via `deletePrivateImageFromCloudinary` with `try/catch` (never fail deletion on cleanup error, never log `publicId`).
+### Displays & Email
+- `formatPayment` (`src/services/payment.service.js`): keep all existing fields (`amount` in paise, `amountRupees` in rupees) and add `originalAmount` (rupees, `originalAmountPaise / 100` or `null`), `discount` (rupees, `discountPaise / 100` or `0`), `couponCode` (`couponCode || null`).
+- `myBookings.service.js` (`formatConsultancyBooking`, `formatProcessingPaymentBooking`): add `originalAmount`, `discount`, `couponCode` (rupees, `null`/`0` when no coupon) to `payment`.
+- `consultancyBookedUserTemplate` (`src/templates/bookingEmail.template.js`): when `payment?.discountPaise > 0 && payment?.couponCode`, insert `"Package price"` and `"Coupon (<code>)"` (`−₹X.XX`) rows before `"Amount paid"`.
+
+### Admin Endpoints (`coupons:manage`)
+- Seed `coupons:manage` in `prisma/seedRbac.js`.
+- Mount in `src/routes/admin.routes.js` with `requireAuth, requirePermission('coupons:manage'), generalLimiter`:
+  - `GET /api/admin/coupons`
+  - `POST /api/admin/coupons`
+  - `PATCH /api/admin/coupons/:id`
+  - `PATCH /api/admin/coupons/:id/status`
+  - `DELETE /api/admin/coupons/:id`
+  - `GET /api/admin/coupons/:id/redemptions`
 
 ---
 
-## 3. Migration SQL
+## 3. Migration SQL (Additive Only)
 
-Target folder: `prisma/migrations/20261202124000_add_advocate_documents/migration.sql` (generated via `prisma migrate diff`).
+Folder: `prisma/migrations/<YYYYMMDDHHMMSS>_add_consultancy_coupons/migration.sql`
 
-Expected SQL:
 ```sql
+-- CreateTable
+CREATE TABLE "Coupon" (
+    "id" TEXT NOT NULL,
+    "code" TEXT NOT NULL,
+    "description" TEXT,
+    "discountType" TEXT NOT NULL,
+    "percentOff" INTEGER,
+    "flatAmountPaise" INTEGER,
+    "maxDiscountPaise" INTEGER,
+    "perUserLimit" INTEGER NOT NULL DEFAULT 1,
+    "isActive" BOOLEAN NOT NULL DEFAULT true,
+    "deletedAt" TIMESTAMP(3),
+    "createdBy" TEXT,
+    "updatedBy" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL,
+
+    CONSTRAINT "Coupon_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "CouponRedemption" (
+    "id" TEXT NOT NULL,
+    "couponId" TEXT NOT NULL,
+    "userId" TEXT NOT NULL,
+    "paymentId" TEXT NOT NULL,
+    "discountPaise" INTEGER NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "CouponRedemption_pkey" PRIMARY KEY ("id")
+);
+
 -- AlterTable
-ALTER TABLE "Advocate" ADD COLUMN "barCouncilIdCardFormat" TEXT,
-ADD COLUMN "barCouncilIdCardPublicId" TEXT,
-ADD COLUMN "barCouncilIdCardUploadedAt" TIMESTAMP(3),
-ADD COLUMN "enrollmentCertificateFormat" TEXT,
-ADD COLUMN "enrollmentCertificatePublicId" TEXT,
-ADD COLUMN "enrollmentCertificateUploadedAt" TIMESTAMP(3);
+ALTER TABLE "Payment" ADD COLUMN "originalAmountPaise" INTEGER,
+ADD COLUMN "discountPaise" INTEGER,
+ADD COLUMN "couponId" TEXT,
+ADD COLUMN "couponCode" TEXT;
+
+-- CreateIndex
+CREATE UNIQUE INDEX "Coupon_code_key" ON "Coupon"("code");
+
+-- CreateIndex
+CREATE INDEX "Coupon_isActive_deletedAt_idx" ON "Coupon"("isActive", "deletedAt");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "CouponRedemption_paymentId_key" ON "CouponRedemption"("paymentId");
+
+-- CreateIndex
+CREATE INDEX "CouponRedemption_couponId_userId_idx" ON "CouponRedemption"("couponId", "userId");
+
+-- CreateIndex
+CREATE INDEX "Payment_couponId_idx" ON "Payment"("couponId");
+
+-- AddForeignKey
+ALTER TABLE "Payment" ADD CONSTRAINT "Payment_couponId_fkey" FOREIGN KEY ("couponId") REFERENCES "Coupon"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "CouponRedemption" ADD CONSTRAINT "CouponRedemption_couponId_fkey" FOREIGN KEY ("couponId") REFERENCES "Coupon"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "CouponRedemption" ADD CONSTRAINT "CouponRedemption_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "CouponRedemption" ADD CONSTRAINT "CouponRedemption_paymentId_fkey" FOREIGN KEY ("paymentId") REFERENCES "Payment"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 ```
 
 ---
 
 ## 4. Files to Change
 
-- `prisma/schema.prisma` — add 6 nullable document columns to `Advocate`.
-- `prisma/migrations/20261202124000_add_advocate_documents/migration.sql` — additive migration SQL.
-- `src/services/cloudinary.service.js` — add `uploadPrivateImageToCloudinary`, `getPrivateDocumentSignedUrl`, `deletePrivateImageFromCloudinary` (with optional client injection for unit tests).
-- `src/routes/advocate.profile.routes.js` — add `POST /documents` route with `generalLimiter` and `upload.fields(...)`.
-- `src/controllers/advocate.profile.controller.js` — add `formatAdvocateDocuments`, `uploadDocuments`, strip raw document columns in profile responses, add `documents` to `getProfile`, and enforce required documents + `missingFields` in `submitForApproval`.
-- `src/controllers/admin.controller.js` — strip raw document columns & add `documents` in `formatAdvocateReviewData`; add `documentsUploaded` booleans in `listPendingAdvocates` and `listRejectedAdvocates`.
-- `src/services/advocateDeletion.service.js` — clean up both private document assets on permanent advocate deletion.
-- `README.md` — add **"Advocate Documents (Bar Council ID card + Enrollment certificate)"** section.
-- `tests/advocateDocuments.test.js` — stubbed Prisma + Cloudinary unit tests.
+- **New:** `src/services/coupon.service.js`
+- **New:** `prisma/migrations/<YYYYMMDDHHMMSS>_add_consultancy_coupons/migration.sql`
+- **Modified:**
+  - `prisma/schema.prisma`
+  - `prisma/seedRbac.js`
+  - `src/middleware/rate-limit.middleware.js`
+  - `src/validators/consultancy.validator.js`
+  - `src/validators/admin.validator.js`
+  - `src/routes/consultancy.routes.js`
+  - `src/controllers/consultancy.controller.js`
+  - `src/controllers/payment.controller.js`
+  - `src/services/payment.service.js`
+  - `src/services/myBookings.service.js`
+  - `src/templates/bookingEmail.template.js`
+  - `src/routes/admin.routes.js`
+  - `src/controllers/admin.controller.js`
+  - `README.md`
 
 ---
 
 ## 5. Request / Response Samples
 
-### `POST /api/advocate/profile/documents` (`multipart/form-data`)
-**Response (`200 OK`):**
+### `GET /api/user/consultancy/offers`
 ```json
 {
   "success": true,
-  "message": "Documents uploaded.",
-  "documents": {
-    "barCouncilIdCard": {
-      "uploaded": true,
-      "uploadedAt": "2026-12-02T07:10:00.000Z",
-      "viewUrl": "https://api.cloudinary.com/v1_1/...",
-      "viewUrlExpiresAt": "2026-12-02T07:20:00.000Z"
-    },
-    "enrollmentCertificate": {
-      "uploaded": false,
-      "uploadedAt": null,
-      "viewUrl": null,
-      "viewUrlExpiresAt": null
-    },
-    "canChange": true
+  "data": [
+    {
+      "code": "FIRST50",
+      "description": "50% off your first consultation",
+      "label": "50% off (up to ₹200)",
+      "discountType": "PERCENT",
+      "percentOff": 50,
+      "flatAmount": null,
+      "maxDiscount": 200,
+      "remainingUses": 1
+    }
+  ]
+}
+```
+
+### `POST /api/user/consultancy/coupon/preview`
+Request:
+```json
+{ "callType": "VIDEO_CALL", "duration": 30, "couponCode": "first50" }
+```
+Response (200):
+```json
+{
+  "success": true,
+  "valid": true,
+  "coupon": { "code": "FIRST50", "label": "50% off (up to ₹200)" },
+  "originalAmount": 899,
+  "discount": 200,
+  "finalAmount": 699
+}
+```
+Response (400):
+```json
+{
+  "success": false,
+  "valid": false,
+  "code": "COUPON_LIMIT_REACHED",
+  "message": "You have already used this coupon the maximum number of times."
+}
+```
+
+### `POST /api/user/consultancy/checkout` (with `couponCode`)
+Request:
+```json
+{
+  "callType": "VIDEO_CALL",
+  "duration": 30,
+  "phoneNumber": "9876543210",
+  "email": "user@example.com",
+  "couponCode": "FIRST50"
+}
+```
+Response (201):
+```json
+{
+  "success": true,
+  "checkout": {
+    "checkoutId": "...",
+    "razorpayOrderId": "order_...",
+    "amount": 69900,
+    "currency": "INR",
+    "originalAmount": 899,
+    "discount": 200,
+    "couponCode": "FIRST50",
+    "keyId": "rzp_...",
+    "status": "CREATED",
+    "expiresAt": "...",
+    "package": { "callType": "VIDEO_CALL", "duration": 30, "price": 699 },
+    "prefill": { "name": "...", "email": "user@example.com", "contact": "9876543210" }
   }
 }
 ```
 
-### `POST /api/advocate/profile/submit-for-approval` (missing documents)
-**Response (`400 Bad Request`):**
+### `POST /api/admin/coupons`
+Request:
 ```json
 {
-  "success": false,
-  "message": "Please complete your Advocate profile before submitting it for approval",
-  "missingFields": ["barCouncilIdCard", "enrollmentCertificate"]
-}
-```
-
-### `POST /api/advocate/profile/documents` (when already `APPROVED`)
-**Response (`409 Conflict`):**
-```json
-{
-  "success": false,
-  "message": "Documents can't be changed after your profile is approved."
+  "code": "FIRST50",
+  "description": "50% off your first consultation",
+  "discountType": "PERCENT",
+  "percentOff": 50,
+  "maxDiscount": 200,
+  "perUserLimit": 1,
+  "isActive": true
 }
 ```
 
@@ -196,6 +298,7 @@ ADD COLUMN "enrollmentCertificateUploadedAt" TIMESTAMP(3);
 
 ## 6. Risks & Mitigations
 
-1. **`...safeAdvocate` spread leaks:** Both `getProfile` and `formatAdvocateReviewData` spread `...safeAdvocate`. Mitigation: explicitly destructure all 6 document columns out before spreading, and assert in unit tests that none of them appear in responses.
-2. **Legacy `APPROVED` advocates without documents:** `submitForApproval` only checks documents for non-`APPROVED` advocates; `checkIsProfileComplete` is unchanged. Existing `APPROVED` advocates are unaffected.
-3. **Production DB & real Cloudinary uploads:** Unit tests stub both Prisma and Cloudinary; no DB writes or real uploads occur during testing.
+1. **Concurrent checkout race exceeding `perUserLimit`:** Two checkouts opened simultaneously before either is PAID could both validate `redemptions < perUserLimit`. Mitigation: On PAID in `syncPaymentFromRazorpay`, still honour the payment, create `CouponRedemption`, and log a warning.
+2. **Idempotency across verify / webhook / cron:** `CouponRedemption.paymentId` is `@unique` and created inside the `FOR UPDATE` transaction; `P2002` is safely ignored if already created.
+3. **Order reuse vs coupon change:** Expiring an old `CREATED` (no attempts) order only happens *after* the new coupon passes validation, preventing a failed coupon typo from invalidating an existing valid checkout.
+4. **Production DB safety:** All migrations are strictly additive (`CREATE TABLE`, `ADD COLUMN`, `CREATE INDEX`, `ADD CONSTRAINT`). No `DROP` or `ALTER COLUMN`.

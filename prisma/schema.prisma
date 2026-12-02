@@ -129,8 +129,9 @@ model User {
   likedAdvocates  AdvocateLike[]
   consultancyRequests ConsultancyRequest[]
   advocateBookings    AdvocateBooking[]
-  feedbacks       Feedback[]
-  payments        Payment[]
+  feedbacks         Feedback[]
+  payments          Payment[]
+  couponRedemptions CouponRedemption[]
 }
 
 model Feedback {
@@ -784,6 +785,10 @@ model Payment {
   phoneNumber          String
   email                String
   amount               Int                 // in paise (e.g. 49900 = ₹499.00)
+  originalAmountPaise  Int?
+  discountPaise        Int?
+  couponId             String?
+  couponCode           String?
   currency             String              @default("INR")
   status               PaymentStatus       @default(CREATED)
   razorpayOrderId      String              @unique
@@ -804,6 +809,8 @@ model Payment {
   user                 User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   consultancyRequest   ConsultancyRequest? @relation(fields: [consultancyRequestId], references: [id], onDelete: SetNull)
   advocateBooking      AdvocateBooking?    @relation(fields: [advocateBookingId], references: [id], onDelete: SetNull)
+  coupon               Coupon?             @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  couponRedemption     CouponRedemption?
   attempts             PaymentAttempt[]
 
   @@index([userId])
@@ -811,6 +818,7 @@ model Payment {
   @@index([createdAt])
   @@index([refundEligibleAt])
   @@index([purpose])
+  @@index([couponId])
 }
 
 model PaymentAttempt {
@@ -1142,6 +1150,43 @@ model AdvocateTestAttempt {
   invite         AdvocateTestInvite @relation(fields: [inviteId], references: [id], onDelete: Cascade)
 
   @@index([advocateId, startedAt])
+}
+
+model Coupon {
+  id               String             @id @default(uuid())
+  code             String             @unique // uppercase
+  description      String?
+  discountType     String             // "PERCENT" | "FLAT"
+  percentOff       Int?               // 1..99 when PERCENT
+  flatAmountPaise  Int?               // > 0 when FLAT
+  maxDiscountPaise Int?               // optional cap, PERCENT only
+  perUserLimit     Int                @default(1)
+  isActive         Boolean            @default(true)
+  deletedAt        DateTime?          // soft delete
+  createdBy        String?
+  updatedBy        String?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  redemptions      CouponRedemption[]
+  payments         Payment[]
+
+  @@index([isActive, deletedAt])
+}
+
+model CouponRedemption {
+  id            String   @id @default(uuid())
+  couponId      String
+  userId        String
+  paymentId     String   @unique // one redemption per payment
+  discountPaise Int
+  createdAt     DateTime @default(now())
+
+  coupon        Coupon   @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  payment       Payment  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  @@index([couponId, userId])
 }
 
 

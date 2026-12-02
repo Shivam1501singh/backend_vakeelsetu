@@ -1,7 +1,8 @@
 import prisma from '../lib/prisma.js';
 import { getRazorpayClient, getRazorpayKeyId, isRazorpayConfigured, isPaymentsEnabled } from '../config/razorpay.js';
 import { getConsultancyPrice } from '../config/consultancyPricing.js';
-import { createConsultancyRequestSchema } from '../validators/consultancy.validator.js';
+import { consultancyCheckoutSchema } from '../validators/consultancy.validator.js';
+import { validateCouponForUser } from '../services/coupon.service.js';
 import {
   checkoutVerifySchema,
   adminPaymentQuerySchema,
@@ -40,14 +41,15 @@ export const createCheckout = async (req, res, next) => {
       });
     }
 
-    const validated = createConsultancyRequestSchema.parse(req.body);
-    const amountInPaise = getConsultancyPrice(validated.callType, validated.duration) * 100;
+    const validated = consultancyCheckoutSchema.parse(req.body);
+    const originalAmountPaise = getConsultancyPrice(validated.callType, validated.duration) * 100;
     const now = new Date();
 
     // Reuse rule: Find existing active order for this user & package
     const existingActivePayment = await prisma.payment.findFirst({
       where: {
         userId: req.user.id,
+        purpose: 'CONSULTANCY',
         callType: validated.callType,
         duration: validated.duration,
         status: { in: ['CREATED', 'PROCESSING', 'FAILED'] },
@@ -56,9 +58,10 @@ export const createCheckout = async (req, res, next) => {
       orderBy: { createdAt: 'desc' }
     });
 
+    let synced = null;
     if (existingActivePayment) {
       // Sync latest status with Razorpay
-      const synced = await syncPaymentFromRazorpay({ paymentId: existingActivePayment.id });
+      synced = await syncPaymentFromRazorpay({ paymentId: existingActivePayment.id });
 
       if (synced.status === 'PAID') {
         return res.status(200).json({
@@ -78,8 +81,41 @@ export const createCheckout = async (req, res, next) => {
           checkoutId: synced.id
         });
       }
+    }
 
-      if (synced.status === 'CREATED' || synced.status === 'FAILED') {
+    // Compute price & validate coupon (client never sends amounts)
+    let finalAmountPaise = originalAmountPaise;
+    let discountPaise = 0;
+    let appliedCouponId = null;
+    let appliedCouponCode = null;
+
+    if (validated.couponCode && validated.couponCode.trim()) {
+      const couponResult = await validateCouponForUser({
+        code: validated.couponCode,
+        userId: req.user.id,
+        pricePaise: originalAmountPaise
+      });
+
+      if (!couponResult.valid) {
+        return res.status(400).json({
+          success: false,
+          valid: false,
+          code: couponResult.code,
+          message: couponResult.message
+        });
+      }
+
+      finalAmountPaise = couponResult.finalPaise;
+      discountPaise = couponResult.discountPaise;
+      appliedCouponId = couponResult.coupon.id;
+      appliedCouponCode = couponResult.coupon.code;
+    }
+
+    if (synced && (synced.status === 'CREATED' || synced.status === 'FAILED')) {
+      const sameCoupon = (synced.couponCode || null) === (appliedCouponCode || null);
+      const sameAmount = synced.amount === finalAmountPaise;
+
+      if (sameCoupon && sameAmount) {
         // Reuse same order; update snapshot if contact changed
         const updated = await prisma.payment.update({
           where: { id: synced.id },
@@ -96,6 +132,9 @@ export const createCheckout = async (req, res, next) => {
             razorpayOrderId: updated.razorpayOrderId,
             amount: updated.amount,
             currency: updated.currency,
+            originalAmount: updated.originalAmountPaise != null ? updated.originalAmountPaise / 100 : null,
+            discount: updated.discountPaise != null ? updated.discountPaise / 100 : 0,
+            couponCode: updated.couponCode || null,
             keyId: getRazorpayKeyId(),
             status: updated.status,
             expiresAt: updated.expiresAt,
@@ -112,6 +151,14 @@ export const createCheckout = async (req, res, next) => {
           }
         });
       }
+
+      // Coupon/amount changed: supersede old CREATED (no attempts) order
+      if (synced.status === 'CREATED' && (!synced.attempts || synced.attempts.length === 0)) {
+        await prisma.payment.update({
+          where: { id: synced.id },
+          data: { status: 'EXPIRED' }
+        });
+      }
     }
 
     // No reusable checkout found; create new Razorpay order
@@ -119,13 +166,14 @@ export const createCheckout = async (req, res, next) => {
     const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
 
     const rzpOrder = await rzpClient.orders.create({
-      amount: amountInPaise,
+      amount: finalAmountPaise,
       currency: 'INR',
       receipt: `cns_${Date.now()}`.slice(0, 40),
       notes: {
         userId: req.user.id,
         callType: validated.callType,
-        duration: String(validated.duration)
+        duration: String(validated.duration),
+        ...(appliedCouponCode ? { couponCode: appliedCouponCode } : {})
       }
     });
 
@@ -136,7 +184,11 @@ export const createCheckout = async (req, res, next) => {
         duration: validated.duration,
         phoneNumber: validated.phoneNumber.trim(),
         email: validated.email.trim().toLowerCase(),
-        amount: amountInPaise,
+        amount: finalAmountPaise,
+        originalAmountPaise: appliedCouponId ? originalAmountPaise : null,
+        discountPaise: appliedCouponId ? discountPaise : null,
+        couponId: appliedCouponId,
+        couponCode: appliedCouponCode,
         currency: 'INR',
         status: 'CREATED',
         razorpayOrderId: rzpOrder.id,
@@ -151,6 +203,9 @@ export const createCheckout = async (req, res, next) => {
         razorpayOrderId: newPayment.razorpayOrderId,
         amount: newPayment.amount,
         currency: newPayment.currency,
+        originalAmount: newPayment.originalAmountPaise != null ? newPayment.originalAmountPaise / 100 : null,
+        discount: newPayment.discountPaise != null ? newPayment.discountPaise / 100 : 0,
+        couponCode: newPayment.couponCode || null,
         keyId: getRazorpayKeyId(),
         status: newPayment.status,
         expiresAt: newPayment.expiresAt,

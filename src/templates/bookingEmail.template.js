@@ -385,11 +385,22 @@ export const consultancyBookedUserTemplate = ({ consultancy, payment, userName }
     ? payment.amount
     : (consultancy?.price ? Math.round(Number(consultancy.price) * 100) : 0);
 
+  const hasCouponDiscount = Boolean(payment?.discountPaise > 0 && payment?.couponCode);
+  const originalAmountPaise = hasCouponDiscount
+    ? (payment.originalAmountPaise ?? (amountPaise + payment.discountPaise))
+    : amountPaise;
+
   const detailRows = [
     { label: 'Contact phone', value: phoneHtml, rawHtml: true },
     { label: 'Contact email', value: email },
     { label: 'Booked on', value: bookedOn },
     { label: 'Payment ID', value: paymentId, isMono: true },
+    ...(hasCouponDiscount
+      ? [
+          { label: 'Package price', value: formatRupees(originalAmountPaise) },
+          { label: `Coupon (${payment.couponCode})`, value: `−${formatRupees(payment.discountPaise)}` }
+        ]
+      : []),
     { label: 'Amount paid', value: formatRupees(amountPaise), isHighlighted: true },
   ];
 
@@ -441,6 +452,12 @@ export const consultancyBookedUserTemplate = ({ consultancy, payment, userName }
     `Contact email: ${email}`,
     `Booked on: ${bookedOn}`,
     `Payment ID: ${paymentId}`,
+    ...(hasCouponDiscount
+      ? [
+          `Package price: ${formatRupees(originalAmountPaise)}`,
+          `Coupon (${payment.couponCode}): -${formatRupees(payment.discountPaise)}`
+        ]
+      : []),
     `Amount paid: ${formatRupees(amountPaise)}`,
     '',
     `View My Bookings: ${dashboardUrl}`

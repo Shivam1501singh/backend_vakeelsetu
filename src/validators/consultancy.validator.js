@@ -35,3 +35,17 @@ export const userConsultancyQuerySchema = z.object({
   page: z.string().regex(/^\d+$/).transform(Number).optional(),
   limit: z.string().regex(/^\d+$/).transform(Number).optional()
 });
+
+export const consultancyCheckoutSchema = createConsultancyRequestSchema.extend({
+  couponCode: z.string().trim().max(50).optional()
+}).strict();
+
+export const couponPreviewSchema = z.object({
+  callType: z.enum(['CALL', 'VIDEO_CALL'], {
+    errorMap: () => ({ message: "Call type must be either 'CALL' or 'VIDEO_CALL'." })
+  }),
+  duration: z.union([z.literal(15), z.literal(30)], {
+    errorMap: () => ({ message: 'Duration must be either 15 or 30 minutes.' })
+  }),
+  couponCode: z.string({ required_error: 'Coupon code is required.' }).trim().min(1, 'Coupon code is required.')
+}).strict();

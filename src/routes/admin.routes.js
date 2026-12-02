@@ -54,6 +54,14 @@ router.post('/withdrawals/:id/mark-paid', requireAuth, requirePermission('payout
 router.post('/withdrawals/:id/reject', requireAuth, requirePermission('payouts:manage'), generalLimiter, adminController.rejectWithdrawal);
 router.get('/advocates/:advocateId/earnings', requireAuth, requirePermission('payouts:view'), generalLimiter, adminController.getAdminAdvocateEarnings);
 
+// Consultancy Coupons Management (coupons:manage)
+router.get('/coupons', requireAuth, requirePermission('coupons:manage'), generalLimiter, adminController.adminListCoupons);
+router.post('/coupons', requireAuth, requirePermission('coupons:manage'), generalLimiter, adminController.adminCreateCoupon);
+router.patch('/coupons/:id', requireAuth, requirePermission('coupons:manage'), generalLimiter, adminController.adminUpdateCoupon);
+router.patch('/coupons/:id/status', requireAuth, requirePermission('coupons:manage'), generalLimiter, adminController.adminToggleCouponStatus);
+router.delete('/coupons/:id', requireAuth, requirePermission('coupons:manage'), generalLimiter, adminController.adminDeleteCoupon);
+router.get('/coupons/:id/redemptions', requireAuth, requirePermission('coupons:manage'), generalLimiter, adminController.adminListCouponRedemptions);
+
 // RBAC Management Routes (Roles, Permissions, User Role Assignments, Users List)
 router.use('/', rbacRoutes);
 

@@ -76,6 +76,9 @@ const formatConsultancyBooking = (item) => {
       ? {
           status: payment.status,
           amount: payment.amount ? payment.amount / 100 : 0,
+          originalAmount: payment.originalAmountPaise != null ? payment.originalAmountPaise / 100 : null,
+          discount: payment.discountPaise != null ? payment.discountPaise / 100 : 0,
+          couponCode: payment.couponCode || null,
           paidAt: payment.paidAt,
           razorpayOrderId: payment.razorpayOrderId,
           razorpayPaymentId,
@@ -130,6 +133,9 @@ const formatProcessingPaymentBooking = (payment) => {
     payment: {
       status: payment.status,
       amount: payment.amount ? payment.amount / 100 : 0,
+      originalAmount: payment.originalAmountPaise != null ? payment.originalAmountPaise / 100 : null,
+      discount: payment.discountPaise != null ? payment.discountPaise / 100 : 0,
+      couponCode: payment.couponCode || null,
       paidAt: payment.paidAt,
       razorpayOrderId: payment.razorpayOrderId,
       razorpayPaymentId,

@@ -86,4 +86,19 @@ export const forgotPasswordLimiter = rateLimit({
   legacyHeaders: false
 });
 
+// Limiter for Consultancy coupon preview (Max 20 requests per minute per user)
+export const couponPreviewLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 20,
+  keyGenerator: (req) => req.user?.id || req.ip,
+  skip: () => process.env.NODE_ENV === 'test',
+  message: {
+    success: false,
+    message: 'Too many coupon preview requests. Please wait a minute before trying again.'
+  },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+
 

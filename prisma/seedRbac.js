@@ -67,6 +67,9 @@ export const DEFAULT_PERMISSIONS = [
   { code: 'payments:view', name: 'View Payments', module: 'PAYMENTS', description: 'Permission to view payments and payment details' },
   { code: 'payments:refund', name: 'Refund Payments', module: 'PAYMENTS', description: 'Permission to execute or manage refunds for payments' },
 
+  // Coupons
+  { code: 'coupons:manage', name: 'Manage Coupons', module: 'COUPONS', description: 'Permission to create, update, toggle, delete, and view consultancy coupons and redemptions' },
+
   // Advocate Bookings
   { code: 'advocate_bookings:view', name: 'View Advocate Bookings', module: 'ADVOCATE_BOOKINGS', description: 'Permission to view advocate bookings list and details' },
 

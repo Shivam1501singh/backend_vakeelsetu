@@ -161,5 +161,73 @@ export const updateTestQuestionSchema = z.object({
   isActive: z.boolean({ invalid_type_error: 'isActive must be a boolean.' }).optional()
 }).strict();
 
+const couponCodeField = z
+  .string({ required_error: 'Coupon code is required.' })
+  .trim()
+  .transform((v) => v.toUpperCase())
+  .refine((v) => /^[A-Z0-9_-]{3,30}$/.test(v), {
+    message: 'Coupon code must be 3–30 characters (letters, numbers, _ or -).'
+  });
+
+export const adminCouponQuerySchema = z.object({
+  status: z.enum(['active', 'inactive', 'all']).optional().default('all'),
+  search: z.string().trim().optional(),
+  page: z.string().regex(/^\d+$/).transform(Number).optional(),
+  limit: z.string().regex(/^\d+$/).transform(Number).optional()
+});
+
+export const createCouponSchema = z.object({
+  code: couponCodeField,
+  description: z.string().trim().max(300).optional().nullable(),
+  discountType: z.enum(['PERCENT', 'FLAT'], {
+    errorMap: () => ({ message: "discountType must be 'PERCENT' or 'FLAT'." })
+  }),
+  percentOff: z.number().int().min(1).max(99).optional().nullable(),
+  flatAmount: z.number().positive({ message: 'flatAmount must be greater than 0.' }).optional().nullable(),
+  maxDiscount: z.number().positive({ message: 'maxDiscount must be greater than 0.' }).optional().nullable(),
+  perUserLimit: z.number().int().min(1, { message: 'perUserLimit must be at least 1.' }).optional().default(1),
+  isActive: z.boolean().optional().default(true)
+}).strict().superRefine((data, ctx) => {
+  if (data.discountType === 'PERCENT') {
+    if (data.percentOff == null) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['percentOff'], message: 'percentOff (1–99) is required for PERCENT coupons.' });
+    }
+    if (data.flatAmount != null) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['flatAmount'], message: 'flatAmount is only allowed for FLAT coupons.' });
+    }
+  } else {
+    if (data.flatAmount == null) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['flatAmount'], message: 'flatAmount (> 0) is required for FLAT coupons.' });
+    }
+    if (data.percentOff != null) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['percentOff'], message: 'percentOff is only allowed for PERCENT coupons.' });
+    }
+    if (data.maxDiscount != null) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['maxDiscount'], message: 'maxDiscount is only allowed for PERCENT coupons.' });
+    }
+  }
+});
+
+export const updateCouponSchema = z.object({
+  code: couponCodeField.optional(),
+  description: z.string().trim().max(300).optional().nullable(),
+  discountType: z.enum(['PERCENT', 'FLAT']).optional(),
+  percentOff: z.number().int().min(1).max(99).optional().nullable(),
+  flatAmount: z.number().positive({ message: 'flatAmount must be greater than 0.' }).optional().nullable(),
+  maxDiscount: z.number().positive({ message: 'maxDiscount must be greater than 0.' }).optional().nullable(),
+  perUserLimit: z.number().int().min(1, { message: 'perUserLimit must be at least 1.' }).optional(),
+  isActive: z.boolean().optional()
+}).strict();
+
+export const toggleCouponStatusSchema = z.object({
+  isActive: z.boolean({ required_error: 'isActive is required.', invalid_type_error: 'isActive must be a boolean.' })
+}).strict();
+
+export const adminCouponRedemptionsQuerySchema = z.object({
+  page: z.string().regex(/^\d+$/).transform(Number).optional(),
+  limit: z.string().regex(/^\d+$/).transform(Number).optional()
+});
+
+
 
 

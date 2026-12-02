@@ -15296,3 +15296,66 @@ Follow this strict 4-step sequence during deployment:
 
 
 
+
+---
+
+## Consultancy Coupons
+
+Admin-managed promo codes for **Consultancy** bookings only (Advocate bookings do not support coupons).
+
+### Rules
+- **Consultancy only:** Advocate bookings are unchanged and do not accept coupon codes.
+- **Code format:** Unique, stored uppercase, `^[A-Z0-9_-]{3,30}$`.
+- **Discount types:**
+  - `PERCENT`: whole number `1–99` (100% not allowed), optional `maxDiscount` cap in rupees.
+  - `FLAT`: amount in rupees (`> 0`, stored in paise).
+- **Per-user limit:** `perUserLimit` (integer `>= 1`, default `1`).
+- **Availability:** Controlled by `isActive` toggle (no validity dates).
+- **Minimum payable amount:** Final payable amount must be at least **₹1** (`100` paise). Any coupon that would reduce a package below ₹1 is **not applicable** to that package.
+- **Server-side pricing:** The client only sends `couponCode`; the backend always computes the original price, discount, and final amount.
+- **Redemption on PAID:** A coupon use is counted only when the payment transitions to `PAID` (`CouponRedemption` created in `syncPaymentFromRazorpay`). Opening/closing checkout does not consume a use.
+- **Refunds:** Refunds return the **amount actually paid** (the discounted amount). **Coupon uses are NOT restored** after a refund.
+
+### Price Math Examples
+- **50% off (max ₹200) on ₹899 (30-min Video Call):** `floor(89900 * 50 / 100) = 44950` paise → capped at `20000` paise (₹200) → final **₹699**.
+- **₹100 flat on ₹199 (15-min Call):** `19900 - 10000 = 9900` paise → final **₹99**.
+- **₹199 flat on ₹199 (15-min Call):** `19900 - 19900 = 0` paise (`< 100` paise) → **not applicable** (`COUPON_NOT_APPLICABLE`).
+
+### Admin Endpoints (`coupons:manage` permission; Main Admin bypasses)
+- `GET /api/admin/coupons?status=active|inactive|all&search=&page=&limit=` — List coupons with `timesUsed` and `totalDiscountGiven`.
+- `POST /api/admin/coupons` — Create coupon (`{ code, description?, discountType, percentOff?, flatAmount?, maxDiscount?, perUserLimit, isActive }`). Duplicate code returns `409`.
+- `PATCH /api/admin/coupons/:id` — Partial update (`code` cannot be changed once used → `409`).
+- `PATCH /api/admin/coupons/:id/status` — Toggle `{ isActive }`.
+- `DELETE /api/admin/coupons/:id` — Soft delete (hidden from offers/list, redemption history kept).
+- `GET /api/admin/coupons/:id/redemptions?page=&limit=` — Paginated redemptions with user (`fullName`, `email`), payment/booking reference, discount, and date.
+
+### User Endpoints (`USER` auth)
+- `GET /api/user/consultancy/offers` — Returns active, non-deleted coupons with `remainingUses > 0` that apply to at least one package:
+  `[{ code, description, label, discountType, percentOff, flatAmount, maxDiscount, remainingUses }]` (rupees).
+- `POST /api/user/consultancy/coupon/preview` — Rate limited to **20 req/min per user**. Body: `{ callType, duration, couponCode }`. Returns `{ valid: true, coupon: { code, label }, originalAmount, discount, finalAmount }` or `400 { valid: false, code, message }`.
+- `POST /api/user/consultancy/checkout` — Accepts optional `couponCode`. Reuses an open checkout only if package **and** coupon/amount match; otherwise marks old `CREATED` (no attempts) order `EXPIRED` and creates a new Razorpay order for the discounted amount. Response `checkout` includes `originalAmount`, `discount`, `couponCode`.
+
+### Display Fields
+My Bookings (`GET /api/user/bookings`), My Payments (`GET /api/user/payments`), and Admin Payments (`GET /api/admin/payments`, `GET /api/admin/payments/:id`) include on the payment object (in rupees, `null`/`0` when no coupon):
+```json
+{ "originalAmount": 899, "discount": 450, "couponCode": "FIRST50", "amount": 449 }
+```
+The consultancy confirmation email includes `"Package price"`, `"Coupon (<CODE>) −₹X.XX"`, and `"Amount paid"` rows when a coupon discount is applied.
+
+### Error Codes
+| Code | HTTP | Message |
+| :--- | :--- | :--- |
+| `COUPON_INVALID` | `400` | This coupon code is not valid. |
+| `COUPON_INACTIVE` | `400` | This coupon is no longer active. |
+| `COUPON_LIMIT_REACHED` | `400` | You have already used this coupon the maximum number of times. |
+| `COUPON_NOT_APPLICABLE` | `400` | This coupon can't be applied to this package. |
+
+### Postman Flow
+1. **Admin creates a coupon:** `POST /api/admin/coupons` with `{ "code": "FIRST50", "description": "50% off up to ₹200", "discountType": "PERCENT", "percentOff": 50, "maxDiscount": 200, "perUserLimit": 1, "isActive": true }`.
+2. **User lists offers:** `GET /api/user/consultancy/offers` → sees `FIRST50` with `remainingUses: 1`.
+3. **User previews coupon:** `POST /api/user/consultancy/coupon/preview` with `{ "callType": "VIDEO_CALL", "duration": 30, "couponCode": "first50" }` → `originalAmount: 899, discount: 200, finalAmount: 699`.
+4. **Checkout & pay:** `POST /api/user/consultancy/checkout` with `couponCode: "FIRST50"` → complete test payment → `POST /api/user/consultancy/checkout/verify` → `GET /api/user/payments` shows `originalAmount: 899, discount: 200, couponCode: "FIRST50", amountRupees: 699`.
+5. **Exceed perUserLimit:** `POST /api/user/consultancy/coupon/preview` again with `FIRST50` → `400 COUPON_LIMIT_REACHED`.
+6. **Admin toggles inactive:** `PATCH /api/admin/coupons/:id/status` with `{ "isActive": false }` → `POST /api/user/consultancy/coupon/preview` → `400 COUPON_INACTIVE`, and it disappears from `GET /api/user/consultancy/offers`.
+7. **Retry checkout with different coupon:** `POST /api/user/consultancy/checkout` with coupon A, then retry same package with coupon B → old `CREATED` order is marked `EXPIRED` and a new Razorpay order is created.
+8. **Admin redemptions list:** `GET /api/admin/coupons/:id/redemptions` → shows user, bookingId, discount, and timestamp.
