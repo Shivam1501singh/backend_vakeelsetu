@@ -20,21 +20,23 @@ export const setCloudinaryClient = (client) => {
  * Uploads a file buffer directly to Cloudinary.
  * @param {Buffer} fileBuffer - The memory buffer of the file.
  * @param {string} [publicId] - Optional predefined public ID (for overwrite).
+ * @param {object} [customOptions] - Optional Cloudinary upload options (e.g. folder, format, public_id).
  * @returns {Promise<{ url: string, publicId: string }>}
  */
-export const uploadBufferToCloudinary = (fileBuffer, publicId = null) => {
+export const uploadBufferToCloudinary = (fileBuffer, publicId = null, customOptions = {}) => {
   return new Promise((resolve, reject) => {
     const options = {
       folder: process.env.CLOUDINARY_FOLDER || 'advocates',
       resource_type: 'image',
+      ...customOptions,
     };
-    
-    if (publicId) {
+
+    if (publicId && !customOptions.public_id) {
       options.public_id = publicId.split('/').pop(); // strip folder prefix if present
       options.overwrite = true;
     }
 
-    const uploadStream = cloudinary.uploader.upload_stream(
+    const uploadStream = cloudinaryClient.uploader.upload_stream(
       options,
       (error, result) => {
         if (error) {
@@ -62,6 +64,19 @@ export const deleteFromCloudinary = async (publicId) => {
     return await cloudinaryClient.uploader.destroy(publicId);
   } catch (error) {
     console.error('Failed to delete image from Cloudinary:', error.message);
+  }
+};
+
+/**
+ * Deletes an empty folder on Cloudinary (best-effort, ignores errors).
+ * @param {string} folderPath - Cloudinary folder path.
+ */
+export const deleteCloudinaryFolder = async (folderPath) => {
+  if (!folderPath) return;
+  try {
+    return await cloudinaryClient.api.delete_folder(folderPath);
+  } catch {
+    // Ignore if folder doesn't exist or isn't empty
   }
 };
 

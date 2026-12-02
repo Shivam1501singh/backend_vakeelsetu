@@ -2,7 +2,11 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import sharp from 'sharp';
-import { uploadBufferToCloudinary, deleteFromCloudinary } from './cloudinary.service.js';
+import {
+  uploadBufferToCloudinary,
+  deleteFromCloudinary,
+  deleteCloudinaryFolder
+} from './cloudinary.service.js';
 
 const UPLOADS_ROOT = path.resolve(process.cwd(), 'uploads');
 const IMAGES_DIR = path.join(UPLOADS_ROOT, 'images');
@@ -46,7 +50,7 @@ export const getBaseUrl = (req = null) => {
 
 /**
  * Resolves an image URL so relative /uploads paths get prefixed with full baseUrl,
- * while leaving full URLs (e.g. legacy Cloudinary) intact.
+ * while leaving full URLs (e.g. Cloudinary) intact.
  */
 export const resolveImageUrl = (url, req = null) => {
   if (!url || typeof url !== 'string') return url;
@@ -59,7 +63,8 @@ export const resolveImageUrl = (url, req = null) => {
 
 /**
  * Returns the small.avif variant URL given a medium.avif URL.
- * Falls back to original URL if not an AVIF variant (e.g. Cloudinary).
+ * Works for both local (/uploads/images/<id>/medium.avif) and Cloudinary (.../<id>/medium.avif).
+ * Falls back to original URL if not an AVIF variant.
  */
 export const getSmallVariantUrl = (url) => {
   if (!url || typeof url !== 'string') return null;
@@ -103,9 +108,36 @@ export const generateImageId = (prefix = 'img') => {
 };
 
 /**
- * Processes an input image buffer based on PHOTO_STORAGE env variable:
- * - If PHOTO_STORAGE === 'cloudinary': uploads directly to Cloudinary and returns CDN URLs.
- * - If PHOTO_STORAGE === 'local': converts into two AVIF variants (small & medium) and stores locally.
+ * Converts an input image buffer into small and medium AVIF buffers in memory.
+ */
+const generateAvifBuffers = async (buffer, preset) => {
+  const [smallBuffer, mediumBuffer] = await Promise.all([
+    sharp(buffer)
+      .rotate() // Auto-orient based on EXIF
+      .resize(preset.small.width, preset.small.height, {
+        fit: preset.small.fit,
+        withoutEnlargement: false
+      })
+      .avif({ quality: preset.small.quality, effort: 4 })
+      .toBuffer(),
+    sharp(buffer)
+      .rotate()
+      .resize(preset.medium.width, preset.medium.height, {
+        fit: preset.medium.fit,
+        withoutEnlargement: true
+      })
+      .avif({ quality: preset.medium.quality, effort: 4 })
+      .toBuffer()
+  ]);
+
+  return { smallBuffer, mediumBuffer };
+};
+
+/**
+ * Processes an input image buffer into dual AVIF variants (small & medium) and stores them
+ * based on PHOTO_STORAGE env variable:
+ * - 'cloudinary' (default): processes AVIF in memory and uploads both small.avif & medium.avif to Cloudinary (zero disk writes).
+ * - 'local': saves small.avif & medium.avif to uploads/images/<imageId>/.
  *
  * @param {object} params
  * @param {Buffer} params.buffer - Raw image file buffer from Multer
@@ -124,32 +156,49 @@ export const processAndSaveImage = async ({
     throw new Error('Valid image file buffer is required for processing.');
   }
 
-  const driver = getStorageDriver();
-
-  // Cloudinary Storage Driver
-  if (driver === 'cloudinary') {
-    const uploadResult = await uploadBufferToCloudinary(buffer, customId);
-    const url = uploadResult.url;
-    const publicId = uploadResult.publicId;
-
-    return {
-      imageId: publicId,
-      publicId,
-      url,
-      smallUrl: url,
-      mediumUrl: url,
-      relativeUrl: url,
-      relativeSmallUrl: url,
-      relativeMediumUrl: url
-    };
-  }
-
-  // Local Storage Driver (Sharp + AVIF dual resolution)
   const preset = CATEGORY_PRESETS[category] || CATEGORY_PRESETS.AVATAR;
   const imageId = customId && typeof customId === 'string' && customId.startsWith('img_')
     ? customId
     : generateImageId(preset.prefix);
 
+  // Convert to dual AVIF buffers in RAM
+  const { smallBuffer, mediumBuffer } = await generateAvifBuffers(buffer, preset);
+
+  const driver = getStorageDriver();
+
+  // Cloudinary Storage Driver (in-memory AVIF -> Cloudinary, no local disk writes)
+  if (driver === 'cloudinary') {
+    const baseFolder = process.env.CLOUDINARY_FOLDER || 'advocates';
+    const cloudinaryFolder = `${baseFolder}/${imageId}`;
+
+    const [smallRes, mediumRes] = await Promise.all([
+      uploadBufferToCloudinary(smallBuffer, null, {
+        folder: cloudinaryFolder,
+        public_id: 'small',
+        format: 'avif',
+        overwrite: true
+      }),
+      uploadBufferToCloudinary(mediumBuffer, null, {
+        folder: cloudinaryFolder,
+        public_id: 'medium',
+        format: 'avif',
+        overwrite: true
+      })
+    ]);
+
+    return {
+      imageId,
+      publicId: imageId,
+      url: mediumRes.url,
+      smallUrl: smallRes.url,
+      mediumUrl: mediumRes.url,
+      relativeUrl: mediumRes.url,
+      relativeSmallUrl: smallRes.url,
+      relativeMediumUrl: mediumRes.url
+    };
+  }
+
+  // Local Storage Driver (writes AVIF buffers to uploads/images/<imageId>/)
   const folderPath = path.join(IMAGES_DIR, imageId);
   if (!fs.existsSync(folderPath)) {
     await fs.promises.mkdir(folderPath, { recursive: true });
@@ -158,25 +207,10 @@ export const processAndSaveImage = async ({
   const smallFilePath = path.join(folderPath, 'small.avif');
   const mediumFilePath = path.join(folderPath, 'medium.avif');
 
-  // Process small variant
-  await sharp(buffer)
-    .rotate() // Auto-orient based on EXIF
-    .resize(preset.small.width, preset.small.height, {
-      fit: preset.small.fit,
-      withoutEnlargement: false
-    })
-    .avif({ quality: preset.small.quality, effort: 4 })
-    .toFile(smallFilePath);
-
-  // Process medium variant
-  await sharp(buffer)
-    .rotate()
-    .resize(preset.medium.width, preset.medium.height, {
-      fit: preset.medium.fit,
-      withoutEnlargement: true
-    })
-    .avif({ quality: preset.medium.quality, effort: 4 })
-    .toFile(mediumFilePath);
+  await Promise.all([
+    fs.promises.writeFile(smallFilePath, smallBuffer),
+    fs.promises.writeFile(mediumFilePath, mediumBuffer)
+  ]);
 
   const baseUrl = getBaseUrl(req);
   const relativeSmall = `/uploads/images/${imageId}/small.avif`;
@@ -196,27 +230,35 @@ export const processAndSaveImage = async ({
 
 /**
  * Safely deletes image assets:
- * - If driver is 'cloudinary' or ID is Cloudinary publicId: destroys asset from Cloudinary.
+ * - If driver is 'cloudinary' or ID is a legacy Cloudinary publicId: destroys assets from Cloudinary.
  * - If local: deletes folder uploads/images/<imageId>/ safely from disk.
  *
- * @param {string} imageId - Unique local image ID or Cloudinary publicId
+ * @param {string} imageId - Unique image ID (img_...) or legacy Cloudinary publicId
  */
 export const deleteImageFolder = async (imageId) => {
   if (!imageId || typeof imageId !== 'string') return;
 
   const trimmed = imageId.trim();
 
-  // If driver is cloudinary or if it's a legacy Cloudinary public ID, remove from Cloudinary
-  if (getStorageDriver() === 'cloudinary' || trimmed.includes('/') || !trimmed.startsWith('img_')) {
-    try {
-      await deleteFromCloudinary(trimmed).catch(() => {});
-    } catch {}
-    if (getStorageDriver() === 'cloudinary' && !trimmed.startsWith('img_')) {
-      return;
-    }
+  // Legacy Cloudinary public ID (contains '/' or doesn't start with 'img_')
+  if (trimmed.includes('/') || !trimmed.startsWith('img_')) {
+    await deleteFromCloudinary(trimmed).catch(() => {});
+    return;
   }
 
-  // Sanitize path against directory traversal
+  // Dual-AVIF imageId (img_...) in Cloudinary mode
+  if (getStorageDriver() === 'cloudinary') {
+    const baseFolder = process.env.CLOUDINARY_FOLDER || 'advocates';
+    const cloudinaryFolder = `${baseFolder}/${trimmed}`;
+    await Promise.all([
+      deleteFromCloudinary(`${cloudinaryFolder}/small`).catch(() => {}),
+      deleteFromCloudinary(`${cloudinaryFolder}/medium`).catch(() => {})
+    ]);
+    await deleteCloudinaryFolder(cloudinaryFolder).catch(() => {});
+    return;
+  }
+
+  // Sanitize path against directory traversal for local storage
   const safeId = path.basename(trimmed);
   if (!safeId || safeId.includes('..') || safeId.includes('/') || safeId.includes('\\')) {
     return;
