@@ -2,6 +2,8 @@ import path from 'path';
 import fs from 'fs';
 import prisma from '../lib/prisma.js';
 import { resolvePdfPath, attachPredefinedPdfToAct, syncPredefinedActPdfs } from '../services/predefinedPdf.service.js';
+import { uploadPdfBufferToCloudinary, deletePdfFromCloudinaryByUrl } from '../services/cloudinary.service.js';
+import { getPdfStorageDriver } from '../middleware/actPdfUpload.middleware.js';
 import * as validator from '../validators/bearerAct.validator.js';
 
 /**
@@ -98,10 +100,23 @@ export const uploadActPdfsHandler = async (req, res, next) => {
     const { displayName: baseDisplayName } = validationResult.data;
 
     const createdPdfs = [];
+    const useCloudinary = getPdfStorageDriver() === 'cloudinary';
 
     for (let i = 0; i < uploadedFiles.length; i++) {
       const file = uploadedFiles[i];
-      const relativePath = path.relative(process.cwd(), file.path);
+      let storedFilePath;
+
+      if (useCloudinary || (file.buffer && !file.path)) {
+        const fileBuffer = file.buffer || fs.readFileSync(file.path);
+        const uploaded = await uploadPdfBufferToCloudinary(fileBuffer, file.originalname);
+        storedFilePath = uploaded.url;
+        if (file.path && fs.existsSync(file.path)) {
+          try { fs.unlinkSync(file.path); } catch {}
+        }
+      } else {
+        storedFilePath = path.relative(process.cwd(), file.path);
+      }
+
       const itemDisplayName = uploadedFiles.length === 1
         ? baseDisplayName
         : `${baseDisplayName} (${file.originalname})`;
@@ -111,7 +126,7 @@ export const uploadActPdfsHandler = async (req, res, next) => {
           actId: act.id,
           displayName: itemDisplayName,
           fileName: file.originalname,
-          filePath: relativePath,
+          filePath: storedFilePath,
           fileSize: file.size,
           mimeType: file.mimetype || 'application/pdf'
         }
@@ -242,6 +257,10 @@ export const viewPdf = async (req, res, next) => {
       });
     }
 
+    if (pdf.filePath && (pdf.filePath.startsWith('http://') || pdf.filePath.startsWith('https://'))) {
+      return res.redirect(pdf.filePath);
+    }
+
     const resolvedPath = resolvePdfPath(pdf.filePath);
 
     if (!resolvedPath || !fs.existsSync(resolvedPath)) {
@@ -276,6 +295,21 @@ export const downloadPdf = async (req, res, next) => {
         success: false,
         message: 'PDF attachment not found'
       });
+    }
+
+    if (pdf.filePath && (pdf.filePath.startsWith('http://') || pdf.filePath.startsWith('https://'))) {
+      try {
+        const response = await fetch(pdf.filePath);
+        if (response.ok) {
+          const arrayBuffer = await response.arrayBuffer();
+          res.setHeader('Content-Type', 'application/pdf');
+          res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(pdf.fileName)}"`);
+          return res.send(Buffer.from(arrayBuffer));
+        }
+      } catch (fetchErr) {
+        console.warn('Failed to stream remote PDF, falling back to redirect:', fetchErr.message);
+      }
+      return res.redirect(pdf.filePath);
     }
 
     const resolvedPath = resolvePdfPath(pdf.filePath);
@@ -405,13 +439,17 @@ export const deleteActPdfHandler = async (req, res, next) => {
       where: { id }
     });
 
-    // Optionally delete uploaded file if desired
-    const resolvedPath = resolvePdfPath(pdf.filePath);
-    if (resolvedPath && fs.existsSync(resolvedPath)) {
-      try {
-        fs.unlinkSync(resolvedPath);
-      } catch (err) {
-        console.warn(`Could not remove file ${resolvedPath}:`, err.message);
+    // Delete from Cloudinary or local disk
+    if (pdf.filePath && (pdf.filePath.startsWith('http://') || pdf.filePath.startsWith('https://'))) {
+      await deletePdfFromCloudinaryByUrl(pdf.filePath).catch(() => {});
+    } else {
+      const resolvedPath = resolvePdfPath(pdf.filePath);
+      if (resolvedPath && fs.existsSync(resolvedPath)) {
+        try {
+          fs.unlinkSync(resolvedPath);
+        } catch (err) {
+          console.warn(`Could not remove file ${resolvedPath}:`, err.message);
+        }
       }
     }
 

@@ -151,3 +151,61 @@ export const deletePrivateImageFromCloudinary = async (publicId) => {
     console.error('Failed to delete private document from Cloudinary:', error.message);
   }
 };
+
+/**
+ * Uploads a PDF buffer to Cloudinary as a raw asset.
+ * @param {Buffer} fileBuffer
+ * @param {string} originalName
+ * @param {string} [folder]
+ * @returns {Promise<{ url: string, publicId: string }>}
+ */
+export const uploadPdfBufferToCloudinary = (fileBuffer, originalName = 'document.pdf', folder = null) => {
+  return new Promise((resolve, reject) => {
+    const baseFolder = process.env.CLOUDINARY_FOLDER || 'advocates';
+    const targetFolder = folder || `${baseFolder}/acts`;
+    const baseName = originalName
+      .replace(/\.pdf$/i, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 80) || 'act';
+    const publicId = `${baseName}-${Date.now()}.pdf`;
+
+    const uploadStream = cloudinaryClient.uploader.upload_stream(
+      {
+        folder: targetFolder,
+        resource_type: 'raw',
+        public_id: publicId,
+        overwrite: true
+      },
+      (error, result) => {
+        if (error) {
+          return reject(new Error(`Cloudinary PDF upload failed: ${error.message}`));
+        }
+        resolve({
+          url: result.secure_url,
+          publicId: result.public_id
+        });
+      }
+    );
+
+    uploadStream.end(fileBuffer);
+  });
+};
+
+/**
+ * Extracts Cloudinary raw publicId from a Cloudinary URL and deletes it.
+ * @param {string} fileUrl
+ * @returns {Promise<any>}
+ */
+export const deletePdfFromCloudinaryByUrl = async (fileUrl) => {
+  if (!fileUrl || !fileUrl.includes('res.cloudinary.com')) return;
+  try {
+    const match = fileUrl.match(/\/raw\/upload\/(?:v\d+\/)?(.+)$/);
+    if (!match || !match[1]) return;
+    const publicId = decodeURIComponent(match[1]);
+    return await cloudinaryClient.uploader.destroy(publicId, {
+      resource_type: 'raw'
+    });
+  } catch (error) {
+    console.error('Failed to delete PDF from Cloudinary:', error.message);
+  }
+};

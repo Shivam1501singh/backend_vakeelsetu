@@ -2,6 +2,11 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 
+export const getPdfStorageDriver = () => {
+  const driver = (process.env.PDF_STORAGE || process.env.PHOTO_STORAGE || 'cloudinary').trim().toLowerCase();
+  return driver === 'local' ? 'local' : 'cloudinary';
+};
+
 export const getUploadDir = () => {
   const isServerless = Boolean(process.env.VERCEL);
   const uploadDir = path.resolve(
@@ -24,7 +29,7 @@ export const getUploadDir = () => {
   return uploadDir;
 };
 
-const storage = multer.diskStorage({
+const diskStorage = multer.diskStorage({
   destination: (req, file, cb) => {
     const uploadDir = getUploadDir();
     cb(null, uploadDir);
@@ -36,6 +41,10 @@ const storage = multer.diskStorage({
     cb(null, `${baseName}-${uniqueSuffix}${ext}`);
   }
 });
+
+const memoryStorage = multer.memoryStorage();
+
+const storage = getPdfStorageDriver() === 'local' ? diskStorage : memoryStorage;
 
 const fileFilter = (req, file, cb) => {
   const ext = path.extname(file.originalname || '').toLowerCase();
